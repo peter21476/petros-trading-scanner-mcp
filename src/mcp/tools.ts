@@ -8,6 +8,7 @@ import {
   intradayPricesInputSchema,
   intradayDecisionCheckInputSchema,
   monitorPriceAlertsInputSchema,
+  socialSentimentInputSchema,
   optionsFlowInputSchema,
   portfolioTradePlanInputSchema,
   positionReviewInputSchema,
@@ -38,6 +39,7 @@ import { getBestTradesToday } from "../services/bestTradesToday.js";
 import { getHistoricalPrices } from "../services/historicalPrices.js";
 import { getIntradayPrices } from "../services/intradayPrices.js";
 import { monitorPriceAlerts } from "../services/priceAlerts.js";
+import { getSocialSentiment } from "../services/socialSentiment.js";
 import { getTechnicalIndicators } from "../services/technicalIndicators.js";
 import { getSectorRotation } from "../services/sectorRotation.js";
 import { getTickerNews } from "../services/tickerNews.js";
@@ -476,6 +478,33 @@ export function registerTools(server: McpServer): void {
         );
       } catch (error) {
         return errorResult(`monitor_price_alerts failed: ${String(error)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_social_sentiment",
+    {
+      description:
+        "Aggregate social sentiment from Reddit (WSB, investing, stocks, options), StockTwits, and optional Twitter/X via Apify. Returns mention counts, bullish/bearish %, buzz level, and top posts. Read-only.",
+      inputSchema: {
+        symbols: socialSentimentInputSchema.shape.symbols,
+        lookback_hours: socialSentimentInputSchema.shape.lookback_hours,
+        sources: socialSentimentInputSchema.shape.sources,
+      },
+    },
+    async (input) => {
+      try {
+        const parsed = socialSentimentInputSchema.parse(input);
+        return jsonResult(
+          await getSocialSentiment(
+            parsed.symbols,
+            parsed.lookback_hours,
+            parsed.sources ?? ["reddit", "stocktwits", "twitter"],
+          ),
+        );
+      } catch (error) {
+        return errorResult(`get_social_sentiment failed: ${String(error)}`);
       }
     },
   );

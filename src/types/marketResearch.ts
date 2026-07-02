@@ -239,3 +239,71 @@ export interface PriceAlertsResponse {
   triggered: PriceAlertResult[];
   notTriggered: PriceAlertResult[];
 }
+
+export type SocialSentimentSource = "reddit" | "stocktwits" | "twitter";
+export type SocialSentimentLabel = "bullish" | "bearish" | "neutral";
+
+export interface RedditSocialMention {
+  source: "reddit";
+  subreddit: string;
+  title: string;
+  score: number;
+  upvoteRatio: number;
+  numComments: number;
+  url: string;
+  createdAt: string;
+  sentiment: SocialSentimentLabel;
+}
+
+export interface StocktwitsSocialMention {
+  source: "stocktwits";
+  text: string;
+  likes: number;
+  createdAt: string;
+  sentiment: SocialSentimentLabel;
+}
+
+export interface TwitterSocialMention {
+  source: "twitter";
+  text: string;
+  likes: number;
+  retweets: number;
+  createdAt: string;
+  sentiment: SocialSentimentLabel;
+}
+
+export type SocialMention =
+  | RedditSocialMention
+  | StocktwitsSocialMention
+  | TwitterSocialMention;
+
+export interface SocialSentimentSummary {
+  symbol: string;
+  totalMentions: number;
+  bullishPct?: number;
+  bearishPct?: number;
+  neutralPct?: number;
+  overallSentiment?: SocialSentimentLabel;
+  engagementScore?: number;
+  wsbMentions?: number;
+  buzzLevel?: "high" | "medium" | "low";
+  topPost?: SocialMention | null;
+}
+
+export interface SymbolSocialSentiment {
+  symbol: string;
+  summary: SocialSentimentSummary;
+  mentions: SocialMention[];
+  error?: string;
+}
+
+export interface SocialSentimentResponse {
+  timestamp: string;
+  source: string;
+  dataFreshness: DataFreshness;
+  warnings: string[];
+  cached?: boolean;
+  cachedAt?: string | null;
+  lookbackHours: number;
+  results: SymbolSocialSentiment[];
+}

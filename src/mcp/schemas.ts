@@ -168,3 +168,15 @@ export const monitorPriceAlertsInputSchema = z.object({
 
 export type IntradayPricesInput = z.infer<typeof intradayPricesInputSchema>;
 export type MonitorPriceAlertsInput = z.infer<typeof monitorPriceAlertsInputSchema>;
+
+export const socialSentimentInputSchema = z.object({
+  symbols: z.array(z.string().min(1).max(10)).min(1).max(10),
+  lookback_hours: z.number().int().min(1).max(168).default(24),
+  sources: z
+    .array(z.enum(["reddit", "stocktwits", "twitter"]))
+    .min(1)
+    .max(3)
+    .optional(),
+});
+
+export type SocialSentimentInput = z.infer<typeof socialSentimentInputSchema>;
