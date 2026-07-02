@@ -5,7 +5,9 @@ import {
   aggressiveWatchlistRankingsInputSchema,
   bestTradesTodayInputSchema,
   historicalPricesInputSchema,
+  intradayPricesInputSchema,
   intradayDecisionCheckInputSchema,
+  monitorPriceAlertsInputSchema,
   optionsFlowInputSchema,
   portfolioTradePlanInputSchema,
   positionReviewInputSchema,
@@ -34,6 +36,8 @@ import {
 } from "../services/tradingTools.js";
 import { getBestTradesToday } from "../services/bestTradesToday.js";
 import { getHistoricalPrices } from "../services/historicalPrices.js";
+import { getIntradayPrices } from "../services/intradayPrices.js";
+import { monitorPriceAlerts } from "../services/priceAlerts.js";
 import { getTechnicalIndicators } from "../services/technicalIndicators.js";
 import { getSectorRotation } from "../services/sectorRotation.js";
 import { getTickerNews } from "../services/tickerNews.js";
@@ -423,6 +427,55 @@ export function registerTools(server: McpServer): void {
         );
       } catch (error) {
         return errorResult(`get_options_flow failed: ${String(error)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_intraday_prices",
+    {
+      description:
+        "Fetch intraday OHLCV bars at 1m, 5m, or 15m with volume spike, trend, and reversal detection via yfinance (15-min delay). Read-only.",
+      inputSchema: {
+        symbols: intradayPricesInputSchema.shape.symbols,
+        interval: intradayPricesInputSchema.shape.interval,
+        lookback_bars: intradayPricesInputSchema.shape.lookback_bars,
+      },
+    },
+    async (input) => {
+      try {
+        const parsed = intradayPricesInputSchema.parse(input);
+        return jsonResult(
+          await getIntradayPrices(
+            parsed.symbols,
+            parsed.interval,
+            parsed.lookback_bars,
+          ),
+        );
+      } catch (error) {
+        return errorResult(`get_intraday_prices failed: ${String(error)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "monitor_price_alerts",
+    {
+      description:
+        "Check symbols against price alert conditions (above/below, percent change, volume spike) using yfinance intraday data. Read-only monitoring — does not send notifications.",
+      inputSchema: {
+        alerts: monitorPriceAlertsInputSchema.shape.alerts,
+        interval: monitorPriceAlertsInputSchema.shape.interval,
+      },
+    },
+    async (input) => {
+      try {
+        const parsed = monitorPriceAlertsInputSchema.parse(input);
+        return jsonResult(
+          await monitorPriceAlerts(parsed.alerts, parsed.interval),
+        );
+      } catch (error) {
+        return errorResult(`monitor_price_alerts failed: ${String(error)}`);
       }
     },
   );

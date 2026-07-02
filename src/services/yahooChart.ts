@@ -9,7 +9,7 @@ import {
   getYahooAuth,
   yahooAuthenticatedGet,
 } from "./yahooCrumb.js";
-import type { OhlcvBar, PriceInterval, PricePeriod } from "../types/marketResearch.js";
+import type { OhlcvBar, ChartInterval, PriceInterval, PricePeriod, IntradayInterval } from "../types/marketResearch.js";
 
 interface YahooChartResponse {
   chart?: {
@@ -79,7 +79,7 @@ function toBars(data: YahooChartResponse): OhlcvBar[] {
 async function fetchYahooChartOnce(
   symbol: string,
   period: PricePeriod,
-  interval: PriceInterval,
+  interval: ChartInterval,
   host: (typeof CHART_HOSTS)[number],
 ): Promise<YahooChartFetchResult> {
   const warnings: string[] = [];
@@ -135,7 +135,7 @@ async function fetchYahooChartOnce(
 export async function fetchYahooChart(
   symbol: string,
   period: PricePeriod,
-  interval: PriceInterval,
+  interval: ChartInterval,
 ): Promise<YahooChartFetchResult> {
   if (isYahooRateLimited()) {
     return {
@@ -170,4 +170,19 @@ export async function fetchYahooDailyBars(
   period: PricePeriod = "1y",
 ): Promise<YahooChartFetchResult> {
   return fetchYahooChart(symbol, period, "1d");
+}
+
+/** yfinance period mapping for intraday intervals. */
+export function intradayPeriodForInterval(interval: IntradayInterval): PricePeriod {
+  return interval === "1m" ? "1d" : "5d";
+}
+
+/**
+ * Fetch intraday OHLCV bars via Yahoo chart API (yfinance data source).
+ */
+export async function fetchYahooIntradayChart(
+  symbol: string,
+  interval: IntradayInterval,
+): Promise<YahooChartFetchResult> {
+  return fetchYahooChart(symbol, intradayPeriodForInterval(interval), interval);
 }

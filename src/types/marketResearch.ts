@@ -2,6 +2,8 @@ import type { DataFreshness } from "./market.js";
 
 export type PricePeriod = "1d" | "5d" | "1mo" | "3mo" | "6mo" | "1y";
 export type PriceInterval = "5m" | "15m" | "1h" | "1d";
+export type IntradayInterval = "1m" | "5m" | "15m";
+export type ChartInterval = PriceInterval | IntradayInterval;
 export type IndicatorInterval = "1h" | "1d";
 
 export interface OhlcvBar {
@@ -152,4 +154,88 @@ export interface OptionsFlowResponse {
   minPremium: number;
   flows: OptionsFlowItem[];
   note?: string;
+}
+
+export interface IntradayBar {
+  timestamp: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export type IntradayTrend = "up" | "down" | "flat";
+export type ReversalSignal = "bullish_reversal" | "bearish_reversal";
+
+export interface IntradaySummary {
+  currentPrice: number;
+  openPrice: number | null;
+  intradayChangePercent: number | null;
+  intradayHigh: number;
+  intradayLow: number;
+  avgVolumePer5Min: number | null;
+  lastBarVolume: number | null;
+  volumeSpike: number | null;
+  trend: IntradayTrend;
+  reversalSignal: ReversalSignal | null;
+}
+
+export interface SymbolIntradayPrices {
+  symbol: string;
+  interval: IntradayInterval;
+  bars?: IntradayBar[];
+  summary?: IntradaySummary;
+  error?: string;
+}
+
+export interface IntradayPricesResponse {
+  timestamp: string;
+  source: string;
+  dataFreshness: DataFreshness;
+  warnings: string[];
+  cached?: boolean;
+  cachedAt?: string | null;
+  interval: IntradayInterval;
+  results: SymbolIntradayPrices[];
+}
+
+export type PriceAlertCondition =
+  | "above"
+  | "below"
+  | "percent_change_above"
+  | "percent_change_below"
+  | "volume_spike";
+
+export interface PriceAlertInput {
+  symbol: string;
+  condition: PriceAlertCondition;
+  value: number;
+  note?: string;
+}
+
+export interface PriceAlertResult {
+  symbol: string;
+  condition: PriceAlertCondition;
+  threshold: number;
+  actualValue: number | null;
+  currentPrice: number | null;
+  note: string;
+  triggered: boolean;
+}
+
+export interface PriceAlertsResponse {
+  timestamp: string;
+  source: string;
+  dataFreshness: DataFreshness;
+  warnings: string[];
+  cached?: boolean;
+  cachedAt?: string | null;
+  summary: {
+    totalAlerts: number;
+    triggered: number;
+    notTriggered: number;
+  };
+  triggered: PriceAlertResult[];
+  notTriggered: PriceAlertResult[];
 }

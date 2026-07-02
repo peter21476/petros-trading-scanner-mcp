@@ -141,3 +141,30 @@ export type HistoricalPricesInput = z.infer<typeof historicalPricesInputSchema>;
 export type TechnicalIndicatorsInput = z.infer<typeof technicalIndicatorsInputSchema>;
 export type TickerNewsInput = z.infer<typeof tickerNewsInputSchema>;
 export type OptionsFlowInput = z.infer<typeof optionsFlowInputSchema>;
+
+export const intradayPricesInputSchema = z.object({
+  symbols: z.array(z.string().min(1).max(10)).min(1).max(10),
+  interval: z.enum(["1m", "5m", "15m"]),
+  lookback_bars: z.number().int().min(1).max(500).default(78),
+});
+
+export const priceAlertSchema = z.object({
+  symbol: z.string().min(1).max(10),
+  condition: z.enum([
+    "above",
+    "below",
+    "percent_change_above",
+    "percent_change_below",
+    "volume_spike",
+  ]),
+  value: z.number(),
+  note: z.string().max(200).optional(),
+});
+
+export const monitorPriceAlertsInputSchema = z.object({
+  alerts: z.array(priceAlertSchema).min(1).max(30),
+  interval: z.enum(["1m", "5m", "15m"]).default("5m"),
+});
+
+export type IntradayPricesInput = z.infer<typeof intradayPricesInputSchema>;
+export type MonitorPriceAlertsInput = z.infer<typeof monitorPriceAlertsInputSchema>;
