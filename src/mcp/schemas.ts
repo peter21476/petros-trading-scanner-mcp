@@ -197,3 +197,18 @@ export const ivRankInputSchema = z.object({
 
 export type AnalyzeOptionsChainInput = z.infer<typeof analyzeOptionsChainInputSchema>;
 export type IvRankInput = z.infer<typeof ivRankInputSchema>;
+
+export const simulateOptionsPnlInputSchema = z.object({
+  symbol: z.string().min(1).max(10),
+  option_type: z.enum(["call", "put"]),
+  strike: z.number().positive(),
+  expiration: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  premium_paid: z.number().positive(),
+  contracts: z.number().int().min(1).max(100).default(1),
+  price_scenarios: z.array(z.number().positive()).optional(),
+  date_scenarios: z
+    .array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/))
+    .optional(),
+});
+
+export type SimulateOptionsPnlInput = z.infer<typeof simulateOptionsPnlInputSchema>;

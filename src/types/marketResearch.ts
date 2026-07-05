@@ -374,3 +374,55 @@ export interface IvRankResponse {
   cachedAt?: string | null;
   results: SymbolIvRank[];
 }
+
+export type PnlOutcome = "profit" | "loss" | "breakeven";
+
+export interface PnlScenario {
+  stockPrice: number;
+  stockChangePct: number;
+  optionValue: number;
+  pnlPerShare: number;
+  pnlPerContract: number;
+  totalPnl: number;
+  pnlPct: number;
+  outcome: PnlOutcome;
+}
+
+export interface PnlMatrixRow {
+  date: string;
+  daysRemaining: number;
+  scenarios: PnlScenario[];
+}
+
+export interface SimulateOptionsKeyMetrics {
+  theoreticalBreakeven: number;
+  breakevenPctMove: number;
+  maxLoss: number;
+  maxLossNote: string;
+  maxProfit: number | "unlimited";
+  maxProfitNote: string;
+}
+
+export interface SimulateOptionsPnlResponse {
+  timestamp: string;
+  source: string;
+  dataFreshness: DataFreshness;
+  warnings: string[];
+  cached?: boolean;
+  cachedAt?: string | null;
+  symbol: string;
+  optionType: "call" | "put";
+  strike: number;
+  expiration: string;
+  daysToExpiration: number;
+  currentStockPrice: number | null;
+  premiumPaid: number;
+  contracts: number;
+  totalCostPaid: number;
+  currentIV: number | null;
+  riskFreeRate: number;
+  keyMetrics: SimulateOptionsKeyMetrics | null;
+  pnlMatrix: PnlMatrixRow[];
+  summary: string;
+  error?: string;
+}

@@ -10,6 +10,7 @@ import {
   intradayDecisionCheckInputSchema,
   ivRankInputSchema,
   monitorPriceAlertsInputSchema,
+  simulateOptionsPnlInputSchema,
   socialSentimentInputSchema,
   optionsFlowInputSchema,
   portfolioTradePlanInputSchema,
@@ -44,6 +45,7 @@ import { monitorPriceAlerts } from "../services/priceAlerts.js";
 import { getSocialSentiment } from "../services/socialSentiment.js";
 import { analyzeOptionsChain } from "../services/analyzeOptionsChain.js";
 import { getIvRank } from "../services/ivRank.js";
+import { simulateOptionsPnl } from "../services/simulateOptionsPnl.js";
 import { getTechnicalIndicators } from "../services/technicalIndicators.js";
 import { getSectorRotation } from "../services/sectorRotation.js";
 import { getTickerNews } from "../services/tickerNews.js";
@@ -562,6 +564,43 @@ export function registerTools(server: McpServer): void {
         return jsonResult(await getIvRank(parsed.symbols, parsed.lookback_days));
       } catch (error) {
         return errorResult(`get_iv_rank failed: ${String(error)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "simulate_options_pnl",
+    {
+      description:
+        "Simulate options P&L across stock price and date scenarios using Black-Scholes. Payoff matrix before placing a trade. Read-only — not financial advice.",
+      inputSchema: {
+        symbol: simulateOptionsPnlInputSchema.shape.symbol,
+        option_type: simulateOptionsPnlInputSchema.shape.option_type,
+        strike: simulateOptionsPnlInputSchema.shape.strike,
+        expiration: simulateOptionsPnlInputSchema.shape.expiration,
+        premium_paid: simulateOptionsPnlInputSchema.shape.premium_paid,
+        contracts: simulateOptionsPnlInputSchema.shape.contracts,
+        price_scenarios: simulateOptionsPnlInputSchema.shape.price_scenarios,
+        date_scenarios: simulateOptionsPnlInputSchema.shape.date_scenarios,
+      },
+    },
+    async (input) => {
+      try {
+        const parsed = simulateOptionsPnlInputSchema.parse(input);
+        return jsonResult(
+          await simulateOptionsPnl(
+            parsed.symbol,
+            parsed.option_type,
+            parsed.strike,
+            parsed.expiration,
+            parsed.premium_paid,
+            parsed.contracts,
+            parsed.price_scenarios,
+            parsed.date_scenarios,
+          ),
+        );
+      } catch (error) {
+        return errorResult(`simulate_options_pnl failed: ${String(error)}`);
       }
     },
   );
