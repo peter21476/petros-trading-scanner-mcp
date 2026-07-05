@@ -307,3 +307,70 @@ export interface SocialSentimentResponse {
   lookbackHours: number;
   results: SymbolSocialSentiment[];
 }
+
+export type OptionChainType = "call" | "put" | "both";
+
+export interface OptionChainCandidate {
+  symbol: string;
+  type: "call" | "put";
+  expiration: string;
+  daysToExpiration: number;
+  strike: number;
+  bid: number;
+  ask: number;
+  mid: number;
+  costPerContract: number;
+  impliedVolatility: number;
+  delta: number;
+  breakeven: number;
+  breakevenPctMove: number;
+  thetaPerDayPerContract: number;
+  volume: number;
+  openInterest: number;
+  probabilityOfProfit: number;
+  rrScore: number;
+  interpretation: string;
+}
+
+export interface AnalyzeOptionsChainResponse {
+  timestamp: string;
+  source: string;
+  dataFreshness: DataFreshness;
+  warnings: string[];
+  cached?: boolean;
+  cachedAt?: string | null;
+  symbol: string;
+  optionType: OptionChainType;
+  expirationRange: string;
+  currentPrice: number | null;
+  totalCandidates: number;
+  topCandidates: OptionChainCandidate[];
+  error?: string;
+}
+
+export interface SymbolIvRank {
+  symbol: string;
+  currentPrice?: number;
+  currentIV?: number | null;
+  currentHV30?: number;
+  ivVsHvRatio?: number | null;
+  ivRank?: number | null;
+  ivPercentile?: number | null;
+  hv52wHigh?: number;
+  hv52wLow?: number;
+  interpretation?: string;
+  expectedMove30d?: number | null;
+  expectedMovePct30d?: number | null;
+  recommendation?: string;
+  error?: string;
+}
+
+export interface IvRankResponse {
+  timestamp: string;
+  source: string;
+  dataFreshness: DataFreshness;
+  warnings: string[];
+  cached?: boolean;
+  cachedAt?: string | null;
+  results: SymbolIvRank[];
+}

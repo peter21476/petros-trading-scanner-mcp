@@ -3,10 +3,12 @@ import {
   dailyBriefingInputSchema,
   earningsCalendarInputSchema,
   aggressiveWatchlistRankingsInputSchema,
+  analyzeOptionsChainInputSchema,
   bestTradesTodayInputSchema,
   historicalPricesInputSchema,
   intradayPricesInputSchema,
   intradayDecisionCheckInputSchema,
+  ivRankInputSchema,
   monitorPriceAlertsInputSchema,
   socialSentimentInputSchema,
   optionsFlowInputSchema,
@@ -40,6 +42,8 @@ import { getHistoricalPrices } from "../services/historicalPrices.js";
 import { getIntradayPrices } from "../services/intradayPrices.js";
 import { monitorPriceAlerts } from "../services/priceAlerts.js";
 import { getSocialSentiment } from "../services/socialSentiment.js";
+import { analyzeOptionsChain } from "../services/analyzeOptionsChain.js";
+import { getIvRank } from "../services/ivRank.js";
 import { getTechnicalIndicators } from "../services/technicalIndicators.js";
 import { getSectorRotation } from "../services/sectorRotation.js";
 import { getTickerNews } from "../services/tickerNews.js";
@@ -486,7 +490,7 @@ export function registerTools(server: McpServer): void {
     "get_social_sentiment",
     {
       description:
-        "Aggregate social sentiment from Reddit (WSB, investing, stocks, options), StockTwits, and optional Twitter/X via Apify. Returns mention counts, bullish/bearish %, buzz level, and top posts. Read-only.",
+        "Aggregate social sentiment from Reddit (OAuth API when REDDIT_CLIENT_ID/SECRET set, else public JSON), StockTwits, and optional Twitter/X via Apify. Read-only.",
       inputSchema: {
         symbols: socialSentimentInputSchema.shape.symbols,
         lookback_hours: socialSentimentInputSchema.shape.lookback_hours,
@@ -505,6 +509,59 @@ export function registerTools(server: McpServer): void {
         );
       } catch (error) {
         return errorResult(`get_social_sentiment failed: ${String(error)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "analyze_options_chain",
+    {
+      description:
+        "Analyze an options chain and return ranked trade candidates with delta, breakeven, theta, POP, and risk/reward score via yfinance. Read-only research — not financial advice.",
+      inputSchema: {
+        symbol: analyzeOptionsChainInputSchema.shape.symbol,
+        option_type: analyzeOptionsChainInputSchema.shape.option_type,
+        min_expiry_days: analyzeOptionsChainInputSchema.shape.min_expiry_days,
+        max_expiry_days: analyzeOptionsChainInputSchema.shape.max_expiry_days,
+        min_delta: analyzeOptionsChainInputSchema.shape.min_delta,
+        max_delta: analyzeOptionsChainInputSchema.shape.max_delta,
+      },
+    },
+    async (input) => {
+      try {
+        const parsed = analyzeOptionsChainInputSchema.parse(input);
+        return jsonResult(
+          await analyzeOptionsChain(
+            parsed.symbol,
+            parsed.option_type,
+            parsed.min_expiry_days,
+            parsed.max_expiry_days,
+            parsed.min_delta,
+            parsed.max_delta,
+          ),
+        );
+      } catch (error) {
+        return errorResult(`analyze_options_chain failed: ${String(error)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_iv_rank",
+    {
+      description:
+        "Compute IV rank and IV percentile vs 52-week historical volatility range. Indicates whether options are cheap or expensive. Read-only.",
+      inputSchema: {
+        symbols: ivRankInputSchema.shape.symbols,
+        lookback_days: ivRankInputSchema.shape.lookback_days,
+      },
+    },
+    async (input) => {
+      try {
+        const parsed = ivRankInputSchema.parse(input);
+        return jsonResult(await getIvRank(parsed.symbols, parsed.lookback_days));
+      } catch (error) {
+        return errorResult(`get_iv_rank failed: ${String(error)}`);
       }
     },
   );

@@ -24,7 +24,9 @@ Read-only **Model Context Protocol (MCP)** server for short-term stock and ETF *
 | `get_historical_prices` | OHLCV history with SMA summary via yfinance (free, 15-min delay) |
 | `get_intraday_prices` | Intraday OHLCV at 1m/5m/15m with trend, volume spike, and reversal detection |
 | `monitor_price_alerts` | Check price alert conditions (above/below, % change, volume spike) against intraday quotes |
-| `get_social_sentiment` | Reddit + StockTwits (+ optional Twitter via Apify) social buzz and sentiment |
+| `get_social_sentiment` | Reddit (OAuth or public API) + StockTwits (+ optional Twitter via Apify) social buzz |
+| `analyze_options_chain` | Ranked options trade candidates with delta, breakeven, theta, and RR score |
+| `get_iv_rank` | IV rank / percentile vs 52-week HV — cheap vs expensive options environment |
 | `get_technical_indicators` | RSI, MACD, Bollinger Bands, volume ratio with interpretation hints |
 | `get_sector_rotation` | All 11 S&P 500 sector ETFs ranked by today's performance with rotation theme |
 | `get_ticker_news` | Recent ticker news with per-article sentiment and overall sentiment score |

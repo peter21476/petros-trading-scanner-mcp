@@ -1,5 +1,10 @@
 import { CACHE_TTL, getCachedWithMeta } from "./cache.js";
 import { safeFetchJson } from "./http.js";
+import {
+  fetchRedditOAuthMentions,
+  fetchRedditOAuthNewPosts,
+  isRedditOAuthEnabled,
+} from "./redditOAuth.js";
 import { logger } from "../utils/logger.js";
 import {
   mentionEngagement,
@@ -150,8 +155,34 @@ async function fetchRedditMentions(
   symbol: string,
   cutoffMs: number,
 ): Promise<{ mentions: RedditSocialMention[]; warnings: string[] }> {
-  const mentions: RedditSocialMention[] = [];
   const warnings: string[] = [];
+
+  // Preferred: Reddit OAuth API (oauth.reddit.com) when credentials are configured
+  if (isRedditOAuthEnabled()) {
+    const oauthSearch = await fetchRedditOAuthMentions(
+      symbol,
+      REDDIT_SUBREDDITS,
+      cutoffMs,
+    );
+    warnings.push(...oauthSearch.warnings);
+
+    if (oauthSearch.mentions.length > 0) {
+      return { mentions: oauthSearch.mentions, warnings };
+    }
+
+    const oauthNew = await fetchRedditOAuthNewPosts(
+      symbol,
+      REDDIT_SUBREDDITS,
+      cutoffMs,
+    );
+    warnings.push(...oauthNew.warnings);
+    if (oauthNew.mentions.length > 0) {
+      return { mentions: oauthNew.mentions, warnings };
+    }
+  }
+
+  // Fallback: unauthenticated public JSON (often blocked with HTTP 403 from cloud IPs)
+  const mentions: RedditSocialMention[] = [];
   let anySuccess = false;
 
   for (const subreddit of REDDIT_SUBREDDITS) {
@@ -195,7 +226,7 @@ async function fetchRedditMentions(
         }
         break;
       } catch (error) {
-        logger.debug("[social_sentiment] Reddit fetch failed", {
+        logger.debug("[social_sentiment] Reddit public JSON failed", {
           symbol,
           subreddit,
           host,
@@ -207,10 +238,12 @@ async function fetchRedditMentions(
     mentions.push(...subredditPosts);
   }
 
-  if (!anySuccess) {
+  if (!anySuccess && !isRedditOAuthEnabled()) {
     warnings.push(
-      `Reddit search unavailable (HTTP 403/blocked) — results may be StockTwits/Twitter only`,
+      "Reddit blocked (HTTP 403). Set REDDIT_CLIENT_ID + REDDIT_CLIENT_SECRET for OAuth API access.",
     );
+  } else if (!anySuccess && isRedditOAuthEnabled()) {
+    warnings.push(`No Reddit mentions found for ${symbol} in lookback window`);
   }
 
   return { mentions, warnings };

@@ -180,3 +180,20 @@ export const socialSentimentInputSchema = z.object({
 });
 
 export type SocialSentimentInput = z.infer<typeof socialSentimentInputSchema>;
+
+export const analyzeOptionsChainInputSchema = z.object({
+  symbol: z.string().min(1).max(10),
+  option_type: z.enum(["call", "put", "both"]).default("call"),
+  min_expiry_days: z.number().int().min(1).max(365).default(21),
+  max_expiry_days: z.number().int().min(1).max(365).default(60),
+  min_delta: z.number().min(0).max(1).default(0.25),
+  max_delta: z.number().min(0).max(1).default(0.75),
+});
+
+export const ivRankInputSchema = z.object({
+  symbols: z.array(z.string().min(1).max(10)).min(1).max(10),
+  lookback_days: z.number().int().min(30).max(504).default(252),
+});
+
+export type AnalyzeOptionsChainInput = z.infer<typeof analyzeOptionsChainInputSchema>;
+export type IvRankInput = z.infer<typeof ivRankInputSchema>;
