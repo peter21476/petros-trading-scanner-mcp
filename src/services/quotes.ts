@@ -31,6 +31,10 @@ import {
 import { getRateLimitedSources, isYahooRateLimited } from "../utils/yahooRateLimit.js";
 import { mapWithConcurrency } from "../utils/asyncPool.js";
 import { logger } from "../utils/logger.js";
+import {
+  fetchPremarketOverlayQuotes,
+  PREMARKET_OVERLAY_TIMEOUT_MS,
+} from "./nasdaqPremarket.js";
 
 const QUOTE_RETRY_DELAY_MS = 400;
 
@@ -367,35 +371,32 @@ async function fillPremarketQuotes(
   }
 
   const started = Date.now();
-  const concurrency = options?.concurrency ?? 8;
-  const skipped: string[] = [];
-  await mapWithConcurrency(missing, concurrency, async (symbol) => {
-    const timeoutMs = quoteTimeout(options);
-    if (timeoutMs < 200) {
-      skipped.push(symbol);
-      return;
-    }
-    const nasdaqQuote = await fetchNasdaqQuoteWithFallback(symbol, timeoutMs);
-    if (nasdaqQuote?.preMarketPrice == null) {
-      return;
-    }
+  const overlay = await fetchPremarketOverlayQuotes(missing, () =>
+    Math.min(PREMARKET_OVERLAY_TIMEOUT_MS, quoteTimeout(options)),
+  );
+  for (const [symbol, nasdaqQuote] of overlay.quotes) {
     const existing = quotes.get(symbol);
     quotes.set(
       symbol,
       existing ? (mergeQuote(existing, nasdaqQuote) ?? nasdaqQuote) : nasdaqQuote,
     );
-  });
+  }
 
-  if (skipped.length > 0) {
+  const unresolved = missing.filter((symbol) => !overlay.quotes.has(symbol));
+  if (unresolved.length > 0 && quoteBudgetExhausted(options)) {
     warnings.push(
-      `Skipped premarket quote overlay after the time budget: ${skipped.join(", ")}`,
+      `Skipped premarket quote overlay after the time budget: ${unresolved.join(", ")}`,
     );
   }
   logger.info("[quotes] stage", {
     stage: "premarket_overlay",
     durationMs: Date.now() - started,
     symbols: missing.length,
-    skipped: skipped.length,
+    resolved: overlay.quotes.size,
+    priorSession: unresolved.length,
+    requests: overlay.requests,
+    failedRequests: overlay.failedRequests,
+    retried: overlay.retried,
   });
 }
 

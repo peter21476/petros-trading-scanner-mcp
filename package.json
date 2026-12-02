@@ -10,7 +10,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "npm run build && node --test dist/services/tradeAnalysis.test.js dist/services/bestTradesToday.test.js dist/services/premarketMovers.test.js dist/utils/sessionQuote.test.js dist/utils/technicalMath.test.js dist/services/yfinanceOptions.test.js dist/services/historicalPrices.test.js dist/utils/intradayMath.test.js dist/services/socialSentiment.test.js dist/utils/optionsAnalysis.test.js dist/utils/blackScholes.test.js",
+    "test": "npm run build && node --test dist/services/tradeAnalysis.test.js dist/services/bestTradesToday.test.js dist/services/premarketMovers.test.js dist/services/nasdaqPremarket.test.js dist/utils/sessionQuote.test.js dist/utils/technicalMath.test.js dist/services/yfinanceOptions.test.js dist/services/historicalPrices.test.js dist/utils/intradayMath.test.js dist/services/socialSentiment.test.js dist/utils/optionsAnalysis.test.js dist/utils/blackScholes.test.js",
     "heroku-postbuild": "npm run build"
   },
   "dependencies": {
