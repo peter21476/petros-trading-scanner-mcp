@@ -128,11 +128,20 @@ export interface BestTradesTodayResponse {
   marketCondition: MarketCondition;
   actionWindow: ActionWindow;
   candidateCount: number;
+  source?: string;
   sources: TradeSetupSources;
+  dataFreshness?: DataFreshness;
   sourceWarnings: string[];
+  warnings?: string[];
   results: BestTradeCandidate[];
   portfolioRotationPlan?: PortfolioRotationPlan;
   summary: string;
+  partial?: boolean;
+  cached?: boolean;
+  cachedAt?: string | null;
+  elapsedMs?: number;
+  error?: string;
+  failingStage?: string;
 }
 
 export interface PortfolioSnapshot {

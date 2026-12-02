@@ -333,7 +333,17 @@ export function registerTools(server: McpServer): void {
         const parsed = bestTradesTodayInputSchema.parse(input);
         return jsonResult(await getBestTradesToday(parsed));
       } catch (error) {
-        return errorResult(`get_best_trades_today failed: ${String(error)}`);
+        const message = error instanceof Error ? error.message : String(error);
+        return jsonResult({
+          error: message,
+          failingStage: "get_best_trades_today",
+          elapsedMs: null,
+          partial: false,
+          cached: false,
+          cachedAt: null,
+          warnings: [`get_best_trades_today failed: ${message}`],
+          results: [],
+        });
       }
     },
   );

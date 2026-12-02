@@ -14,14 +14,17 @@ export function isFinnhubEnabled(): boolean {
   return Boolean(process.env.FINNHUB_API_KEY?.trim());
 }
 
-export async function fetchFinnhubQuote(symbol: string): Promise<YahooQuote | null> {
+export async function fetchFinnhubQuote(
+  symbol: string,
+  timeoutMs = 15_000,
+): Promise<YahooQuote | null> {
   const token = process.env.FINNHUB_API_KEY?.trim();
   if (!token) {
     return null;
   }
 
   const url = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(symbol)}&token=${token}`;
-  const data = await safeFetchJson<FinnhubQuoteResponse>(url);
+  const data = await safeFetchJson<FinnhubQuoteResponse>(url, undefined, timeoutMs);
   if (!data || data.c == null || data.c === 0) {
     return null;
   }

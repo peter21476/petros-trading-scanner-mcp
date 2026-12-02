@@ -143,10 +143,31 @@ async function fetchSparkChunkOnce(
 
   const joined = symbols.map((symbol) => encodeURIComponent(symbol)).join(",");
   const url = `https://${host}/v7/finance/spark?symbols=${joined}&range=1d&interval=1d`;
+  const started = Date.now();
 
-  const response = await withYahooThrottle(() =>
-    fetch(url, { headers: YAHOO_SPARK_HEADERS }),
-  );
+  let response: Response;
+  try {
+    response = await withYahooThrottle(() =>
+      fetch(url, { headers: YAHOO_SPARK_HEADERS }),
+    );
+  } catch (error) {
+    logger.warn("[upstream]", {
+      url,
+      durationMs: Date.now() - started,
+      ok: false,
+      symbols: symbols.length,
+      error: String(error),
+    });
+    throw error;
+  }
+
+  logger.info("[upstream]", {
+    url: `https://${host}/v7/finance/spark`,
+    status: response.status,
+    durationMs: Date.now() - started,
+    ok: response.ok,
+    symbols: symbols.length,
+  });
 
   if (!response.ok) {
     return { status: response.status, quotes: map };

@@ -27,6 +27,7 @@ async function fetchMarketWatchHtml(url: string): Promise<{
 }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
+  const started = Date.now();
 
   try {
     const response = await fetch(url, {
@@ -34,7 +35,23 @@ async function fetchMarketWatchHtml(url: string): Promise<{
       headers: MARKETWATCH_HEADERS,
     });
     const html = await response.text();
+    logger.info("[upstream]", {
+      url,
+      status: response.status,
+      durationMs: Date.now() - started,
+      ok: response.ok,
+    });
     return { status: response.status, html };
+  } catch (error) {
+    const timedOut = error instanceof Error && error.name === "AbortError";
+    logger.warn("[upstream]", {
+      url,
+      durationMs: Date.now() - started,
+      ok: false,
+      timeout: timedOut,
+      error: timedOut ? "timeout after 15000ms" : String(error),
+    });
+    throw error;
   } finally {
     clearTimeout(timeout);
   }

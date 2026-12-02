@@ -24,6 +24,7 @@ import {
   stampQuoteSourceQuality,
 } from "../utils/quoteConfidence.js";
 import { getRateLimitedSources, isYahooRateLimited } from "../utils/yahooRateLimit.js";
+import { mapWithConcurrency } from "../utils/asyncPool.js";
 import { logger } from "../utils/logger.js";
 
 const QUOTE_RETRY_DELAY_MS = 400;
@@ -96,11 +97,14 @@ const NASDAQ_HEADERS = {
 async function fetchNasdaqQuote(
   symbol: string,
   assetClass: "stocks" | "etf",
+  timeoutMs = 15_000,
 ): Promise<YahooQuote | null> {
   const url = `https://api.nasdaq.com/api/quote/${encodeURIComponent(symbol)}/info?assetclass=${assetClass}`;
-  const data = await safeFetchJson<NasdaqQuoteResponse>(url, {
-    headers: NASDAQ_HEADERS,
-  });
+  const data = await safeFetchJson<NasdaqQuoteResponse>(
+    url,
+    { headers: NASDAQ_HEADERS },
+    timeoutMs,
+  );
 
   const primary = data?.data?.primaryData;
   if (!primary?.lastSalePrice) {
@@ -146,12 +150,18 @@ async function fetchNasdaqQuote(
   });
 }
 
-async function fetchNasdaqQuoteWithFallback(symbol: string): Promise<YahooQuote | null> {
-  const stockQuote = await fetchNasdaqQuote(symbol, "stocks");
-  if (stockQuote) {
-    return stockQuote;
+async function fetchNasdaqQuoteWithFallback(
+  symbol: string,
+  timeoutMs = 15_000,
+  assetClasses: Array<"stocks" | "etf"> = ["stocks", "etf"],
+): Promise<YahooQuote | null> {
+  for (const assetClass of assetClasses) {
+    const quote = await fetchNasdaqQuote(symbol, assetClass, timeoutMs);
+    if (quote) {
+      return quote;
+    }
   }
-  return fetchNasdaqQuote(symbol, "etf");
+  return null;
 }
 
 async function fetchNasdaqQuotes(symbols: string[]): Promise<Map<string, YahooQuote>> {
@@ -301,6 +311,8 @@ async function corroborateWithNasdaq(
   quotes: Map<string, YahooQuote>,
   symbols: string[],
 ): Promise<void> {
+  const started = Date.now();
+  let fetched = 0;
   for (const symbol of symbols) {
     const existing = quotes.get(symbol);
     if (!existing?.price || existing.multiSourceAgree) {
@@ -311,7 +323,14 @@ async function corroborateWithNasdaq(
       continue;
     }
 
+    const callStarted = Date.now();
     const nasdaqQuote = await fetchNasdaqQuoteWithFallback(symbol);
+    fetched += 1;
+    logger.info("[quotes] nasdaq corroboration", {
+      symbol,
+      durationMs: Date.now() - callStarted,
+      found: Boolean(nasdaqQuote?.price),
+    });
     if (!nasdaqQuote) {
       continue;
     }
@@ -321,6 +340,12 @@ async function corroborateWithNasdaq(
       quotes.set(symbol, merged);
     }
   }
+  logger.info("[quotes] stage", {
+    stage: "nasdaq_corroboration",
+    durationMs: Date.now() - started,
+    symbols: symbols.length,
+    fetched,
+  });
 }
 
 async function resolveSymbolQuote(
@@ -372,11 +397,32 @@ async function resolveSymbolQuote(
   return quote;
 }
 
+export interface FetchQuotesOptions {
+  finvizSnapshot?: FinvizSnapshotContext | FinvizHomepageData | null;
+  /** Stop starting new upstream calls at this timestamp. */
+  deadlineAt?: number;
+  /** Max in-flight per-symbol calls. Unset keeps the existing unbounded batches. */
+  concurrency?: number;
+  perCallTimeoutMs?: number;
+  /** Skip the sequential Nasdaq corroboration pass. */
+  skipCorroboration?: boolean;
+}
+
+function quoteTimeout(options?: FetchQuotesOptions): number {
+  const cap = options?.perCallTimeoutMs ?? 15_000;
+  if (options?.deadlineAt == null) {
+    return cap;
+  }
+  return Math.min(cap, options.deadlineAt - Date.now());
+}
+
+function quoteBudgetExhausted(options?: FetchQuotesOptions): boolean {
+  return options?.deadlineAt != null && Date.now() >= options.deadlineAt;
+}
+
 export async function fetchQuotes(
   symbols: string[],
-  options?: {
-    finvizSnapshot?: FinvizSnapshotContext | FinvizHomepageData | null;
-  },
+  options?: FetchQuotesOptions,
 ): Promise<{
   quotes: Map<string, YahooQuote>;
   warnings: string[];
@@ -395,9 +441,13 @@ export async function fetchQuotes(
   };
 }> {
   const unique = [...new Set(symbols.map((symbol) => symbol.toUpperCase()))].sort();
+  const bounded =
+    options?.deadlineAt != null ||
+    options?.skipCorroboration === true ||
+    options?.concurrency != null;
   const cacheKey = `quotes:resolved:${unique.join(",")}:v2`;
 
-  return getCached(cacheKey, CACHE_TTL.MARKET_DATA_MS, async () => {
+  const compute = async () => {
     const warnings: string[] = [];
     const resolved = new Map<string, YahooQuote>();
     const providersAttempted = new Set<string>();
@@ -412,9 +462,39 @@ export async function fetchQuotes(
       : new Map<string, YahooQuote>();
 
     let finnhubBatch = new Map<string, YahooQuote>();
-    if (isFinnhubEnabled()) {
+    if (quoteBudgetExhausted(options)) {
+      warnings.push("Skipped finnhub_batch after the time budget");
+    } else if (isFinnhubEnabled()) {
       providersAttempted.add("Finnhub");
-      finnhubBatch = await fetchFinnhubQuotes(unique);
+      const finnhubStarted = Date.now();
+      if (options?.concurrency != null) {
+        const skipped: string[] = [];
+        await mapWithConcurrency(unique, options.concurrency, async (symbol) => {
+          const timeoutMs = quoteTimeout(options);
+          if (timeoutMs < 200) {
+            skipped.push(symbol);
+            return;
+          }
+          const quote = await fetchFinnhubQuote(symbol, timeoutMs);
+          if (quote) {
+            finnhubBatch.set(symbol.toUpperCase(), quote);
+          }
+        });
+        if (skipped.length > 0) {
+          warnings.push(
+            `Skipped finnhub quotes after the time budget: ${skipped.join(", ")}`,
+          );
+        }
+      } else {
+        finnhubBatch = await fetchFinnhubQuotes(unique);
+      }
+      logger.info("[quotes] stage", {
+        stage: "finnhub_batch",
+        durationMs: Date.now() - finnhubStarted,
+        requested: unique.length,
+        resolved: finnhubBatch.size,
+        concurrency: options?.concurrency ?? null,
+      });
     }
 
     let stillMissing = unique.filter((symbol) => !finnhubBatch.has(symbol));
@@ -422,15 +502,54 @@ export async function fetchQuotes(
     let alphaBatch = new Map<string, YahooQuote>();
     if (stillMissing.length > 0 && isAlphaVantageEnabled()) {
       providersAttempted.add("Alpha Vantage");
+      const alphaStarted = Date.now();
       alphaBatch = await fetchAlphaVantageQuotes(stillMissing);
+      logger.info("[quotes] stage", {
+        stage: "alpha_vantage_batch",
+        durationMs: Date.now() - alphaStarted,
+        requested: stillMissing.length,
+        resolved: alphaBatch.size,
+      });
     }
 
     stillMissing = stillMissing.filter((symbol) => !alphaBatch.has(symbol));
 
     let nasdaqBatch = new Map<string, YahooQuote>();
-    if (stillMissing.length > 0) {
+    if (stillMissing.length > 0 && quoteBudgetExhausted(options)) {
+      warnings.push(
+        `Skipped nasdaq_batch after the time budget: ${stillMissing.join(", ")}`,
+      );
+    } else if (stillMissing.length > 0) {
       providersAttempted.add("Nasdaq");
-      nasdaqBatch = await fetchNasdaqQuotes(stillMissing);
+      const nasdaqStarted = Date.now();
+      if (options?.concurrency != null) {
+        const skipped: string[] = [];
+        await mapWithConcurrency(stillMissing, options.concurrency, async (symbol) => {
+          const timeoutMs = quoteTimeout(options);
+          if (timeoutMs < 200) {
+            skipped.push(symbol);
+            return;
+          }
+          const quote = await fetchNasdaqQuoteWithFallback(symbol, timeoutMs, ["stocks"]);
+          if (quote) {
+            nasdaqBatch.set(symbol.toUpperCase(), quote);
+          }
+        });
+        if (skipped.length > 0) {
+          warnings.push(
+            `Skipped nasdaq quotes after the time budget: ${skipped.join(", ")}`,
+          );
+        }
+      } else {
+        nasdaqBatch = await fetchNasdaqQuotes(stillMissing);
+      }
+      logger.info("[quotes] stage", {
+        stage: "nasdaq_batch",
+        durationMs: Date.now() - nasdaqStarted,
+        requested: stillMissing.length,
+        resolved: nasdaqBatch.size,
+        concurrency: options?.concurrency ?? null,
+      });
     }
 
     stillMissing = stillMissing.filter((symbol) => !nasdaqBatch.has(symbol));
@@ -443,7 +562,11 @@ export async function fetchQuotes(
       warnings: [] as string[],
     };
 
-    if (stillMissing.length > 0) {
+    if (stillMissing.length > 0 && quoteBudgetExhausted(options)) {
+      warnings.push(
+        `Skipped yahoo_spark_batch after the time budget: ${stillMissing.join(", ")}`,
+      );
+    } else if (stillMissing.length > 0) {
       if (isYahooRateLimited()) {
         providersAttempted.add("Yahoo Finance (skipped — rate-limited)");
         yahooResult.warnings.push(
@@ -451,7 +574,38 @@ export async function fetchQuotes(
         );
       } else {
         providersAttempted.add("Yahoo Finance");
-        yahooResult = await fetchYahooSparkQuotes(stillMissing);
+        const yahooStarted = Date.now();
+        const yahooWork = fetchYahooSparkQuotes(stillMissing).catch((error: unknown) => {
+          logger.warn("[quotes] yahoo spark failed", { error: String(error) });
+          return {
+            quotes: new Map<string, YahooQuote>(),
+            yahooBatchResolved: 0,
+            yahooBatchRequested: stillMissing.length,
+            rateLimited: false,
+            warnings: [error instanceof Error ? error.message : String(error)],
+          };
+        });
+        if (options?.perCallTimeoutMs != null) {
+          const timeoutMs = Math.max(quoteTimeout(options), 0);
+          const raced = await Promise.race([
+            yahooWork,
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+          ]);
+          if (raced) {
+            yahooResult = raced;
+          } else {
+            warnings.push("Yahoo Finance spark timed out");
+          }
+        } else {
+          yahooResult = await yahooWork;
+        }
+        logger.info("[quotes] stage", {
+          stage: "yahoo_spark_batch",
+          durationMs: Date.now() - yahooStarted,
+          requested: stillMissing.length,
+          resolved: yahooResult.quotes.size,
+          rateLimited: yahooResult.rateLimited,
+        });
       }
       warnings.push(...yahooResult.warnings);
     }
@@ -474,27 +628,79 @@ export async function fetchQuotes(
       return !quote || quote.price == null;
     });
 
-    if (unresolvedAfterBatch.length > 0) {
+    if (unresolvedAfterBatch.length > 0 && quoteBudgetExhausted(options)) {
+      warnings.push(
+        `Skipped individual_fallback after the time budget: ${unresolvedAfterBatch.join(", ")}`,
+      );
+    } else if (unresolvedAfterBatch.length > 0) {
       logger.info("Resolving remaining quotes individually", {
         symbols: unresolvedAfterBatch,
       });
+      const individualStarted = Date.now();
 
-      for (const symbol of unresolvedAfterBatch) {
-        const quote = await resolveSymbolQuote(
-          symbol,
-          finvizQuotes.get(symbol),
-          providersAttempted,
+      if (options?.concurrency != null) {
+        const skipped: string[] = [];
+        await mapWithConcurrency(
+          unresolvedAfterBatch,
+          options.concurrency,
+          async (symbol) => {
+            const timeoutMs = quoteTimeout(options);
+            if (timeoutMs < 200) {
+              skipped.push(symbol);
+              return;
+            }
+            const quote = await fetchFinnhubQuote(symbol, timeoutMs);
+            if (quote?.price) {
+              resolved.set(symbol, quote);
+              return;
+            }
+            const finvizQuote = finvizQuotes.get(symbol);
+            if (finvizQuote?.price) {
+              resolved.set(symbol, finvizQuote);
+            }
+          },
         );
-        if (quote) {
-          resolved.set(symbol, quote);
+        if (skipped.length > 0) {
+          warnings.push(
+            `Skipped individual quotes after the time budget: ${skipped.join(", ")}`,
+          );
         }
-        if (unresolvedAfterBatch.indexOf(symbol) < unresolvedAfterBatch.length - 1) {
-          await delay(QUOTE_RETRY_DELAY_MS);
+      } else {
+        for (const symbol of unresolvedAfterBatch) {
+          const quote = await resolveSymbolQuote(
+            symbol,
+            finvizQuotes.get(symbol),
+            providersAttempted,
+          );
+          if (quote) {
+            resolved.set(symbol, quote);
+          }
+          if (unresolvedAfterBatch.indexOf(symbol) < unresolvedAfterBatch.length - 1) {
+            await delay(QUOTE_RETRY_DELAY_MS);
+          }
         }
       }
+      logger.info("[quotes] stage", {
+        stage: "individual_fallback",
+        durationMs: Date.now() - individualStarted,
+        requested: unresolvedAfterBatch.length,
+      });
     }
 
-    await corroborateWithNasdaq(resolved, unique);
+    if (options?.skipCorroboration || quoteBudgetExhausted(options)) {
+      logger.info("[quotes] stage", {
+        stage: "nasdaq_corroboration",
+        durationMs: 0,
+        skipped: true,
+        reason: options?.skipCorroboration ? "skipped" : "time_budget",
+        symbols: unique.length,
+      });
+      if (quoteBudgetExhausted(options) && !options?.skipCorroboration) {
+        warnings.push("Skipped nasdaq_corroboration after the time budget");
+      }
+    } else {
+      await corroborateWithNasdaq(resolved, unique);
+    }
 
     for (const symbol of unique) {
       const quote = resolved.get(symbol);
@@ -544,7 +750,13 @@ export async function fetchQuotes(
         bySourceQuality: countBySourceQuality(resolved.values()),
       },
     };
-  });
+  };
+
+  if (bounded) {
+    return compute();
+  }
+
+  return getCached(cacheKey, CACHE_TTL.MARKET_DATA_MS, compute);
 }
 
 export function snapshotContextFromHomepage(

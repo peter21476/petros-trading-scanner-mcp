@@ -1,6 +1,5 @@
-import { CACHE_TTL, getCached } from "./cache.js";
+import { CACHE_TTL } from "./cache.js";
 import { safeFetchFinvizHomepage } from "./finviz.js";
-import { getPremarketMovers } from "./marketData.js";
 import { portfolioFromAccountContext } from "./portfolio.js";
 import { buildPortfolioRotationPlan } from "./portfolioRotation.js";
 import {
@@ -20,6 +19,7 @@ import {
   SEMICONDUCTOR_SYMBOLS,
   type SnapshotStock,
 } from "../types/market.js";
+import type { DataFreshness } from "../types/market.js";
 import type {
   BestTradeCandidate,
   BestTradesTodayResponse,
@@ -28,10 +28,12 @@ import type {
   RiskTolerance,
   SetupType,
   TradeCandidateScores,
+  TradeSetupSources,
   TradeTimeframe,
 } from "../types/trading.js";
 import { TRADING_DISCLAIMER } from "../types/trading.js";
 import { detectMarketSession } from "../utils/marketSession.js";
+import { logger } from "../utils/logger.js";
 
 const MEGA_CAP_TECH = ["AAPL", "MSFT", "GOOGL", "META", "AMZN", "NVDA"] as const;
 const INDEX_ETFS = ["QQQ", "SOXL", "TQQQ", "SPY"] as const;
@@ -40,6 +42,19 @@ const HIGH_LIQUIDITY = new Set<string>([
   ...INDEX_ETFS,
   ...SEMICONDUCTOR_SYMBOLS,
 ]);
+
+const UNIVERSE_CAP = 40;
+const TIME_BUDGET_MS = 20_000;
+const QUOTE_CONCURRENCY = 8;
+const QUOTE_TIMEOUT_MS = 5_000;
+
+interface StoredBestTrades {
+  data: BestTradesTodayResponse;
+  storedAt: number;
+}
+
+const freshResults = new Map<string, StoredBestTrades>();
+const lastGoodResults = new Map<string, StoredBestTrades>();
 
 const SCORE_WEIGHTS = {
   momentum: 0.2,
@@ -246,60 +261,111 @@ function buildCatalystList(analysis: SymbolAnalysisInput): string[] {
   return catalysts.slice(0, 5);
 }
 
+/**
+ * One Finviz snapshot, ranked by volume then absolute move, capped so the
+ * tool never deep-scans hundreds of symbols. Core names fill leftover slots
+ * only when the snapshot is thinner than the cap.
+ */
+export function selectUniverseSymbols(
+  movers: SnapshotStock[],
+  cap = UNIVERSE_CAP,
+): string[] {
+  const best = new Map<string, { symbol: string; volume: number; momentum: number }>();
+  for (const item of movers) {
+    const symbol = item.symbol?.trim().toUpperCase();
+    if (!symbol) {
+      continue;
+    }
+    const volume = item.volume ?? 0;
+    const momentum = Math.abs(item.changePercent ?? 0);
+    const existing = best.get(symbol);
+    if (
+      !existing ||
+      volume > existing.volume ||
+      (volume === existing.volume && momentum > existing.momentum)
+    ) {
+      best.set(symbol, { symbol, volume, momentum });
+    }
+  }
+
+  const ranked = [...best.values()]
+    .sort(
+      (a, b) =>
+        b.volume - a.volume ||
+        b.momentum - a.momentum ||
+        a.symbol.localeCompare(b.symbol),
+    )
+    .map((item) => item.symbol);
+
+  const selected: string[] = [];
+  const seen = new Set<string>();
+  const push = (symbol: string) => {
+    if (selected.length >= cap || seen.has(symbol)) {
+      return;
+    }
+    seen.add(symbol);
+    selected.push(symbol);
+  };
+
+  for (const symbol of ranked) {
+    push(symbol);
+  }
+  if (selected.length < cap) {
+    for (const symbol of [...MEGA_CAP_TECH, ...INDEX_ETFS, ...SEMICONDUCTOR_SYMBOLS]) {
+      push(symbol);
+    }
+  }
+  return selected;
+}
+
 export async function buildCandidateUniverse(input: {
   symbols?: string[];
   sourceWarnings: string[];
-}): Promise<string[]> {
+}): Promise<{ symbols: string[]; finviz: Awaited<ReturnType<typeof safeFetchFinvizHomepage>> | null }> {
   if (input.symbols && input.symbols.length > 0) {
-    return [...new Set(input.symbols.map((s) => s.toUpperCase()))];
+    return {
+      symbols: [...new Set(input.symbols.map((symbol) => symbol.toUpperCase()))].slice(
+        0,
+        UNIVERSE_CAP,
+      ),
+      finviz: null,
+    };
   }
 
-  const candidates = new Set<string>([
-    ...MEGA_CAP_TECH,
-    ...INDEX_ETFS,
-    ...SEMICONDUCTOR_SYMBOLS,
-  ]);
-
+  const finvizStarted = Date.now();
   const finviz = await safeFetchFinvizHomepage();
+  logger.info("[best_trades] stage", {
+    stage: "universe_finviz",
+    durationMs: Date.now() - finvizStarted,
+    ok: Boolean(finviz.data),
+  });
   if (finviz.warning) {
     input.sourceWarnings.push(finviz.warning);
   }
-
-  const ingest = (items: SnapshotStock[]) => {
-    for (const item of items.slice(0, 15)) {
-      if (item.symbol) {
-        candidates.add(item.symbol.toUpperCase());
-      }
-    }
-  };
-
-  if (finviz.data) {
-    ingest(finviz.data.topGainers);
-    ingest(finviz.data.unusualVolume);
-    ingest(finviz.data.newHighs);
-    ingest(finviz.data.majorNews);
-  } else {
+  if (!finviz.data) {
     input.sourceWarnings.push("Finviz snapshot unavailable for candidate universe");
+    return {
+      symbols: selectUniverseSymbols([], UNIVERSE_CAP),
+      finviz,
+    };
   }
 
-  try {
-    const premarket = await getPremarketMovers(15);
-    for (const bucket of [
-      premarket.leaders,
-      premarket.laggards,
-      premarket.mostActive,
-    ]) {
-      for (const mover of bucket.slice(0, 10)) {
-        if (mover.symbol) {
-          candidates.add(mover.symbol.toUpperCase());
-        }
-      }
-    }
-  } catch {
-    input.sourceWarnings.push("Premarket movers unavailable for candidate universe");
-  }
-
-  return [...candidates].slice(0, 40);
+  const symbols = selectUniverseSymbols(
+    [
+      ...finviz.data.topGainers,
+      ...finviz.data.topLosers,
+      ...finviz.data.unusualVolume,
+      ...finviz.data.newHighs,
+      ...finviz.data.majorNews,
+    ],
+    UNIVERSE_CAP,
+  );
+  logger.info("[best_trades] stage", {
+    stage: "universe_ranked",
+    symbols: symbols.length,
+    cap: UNIVERSE_CAP,
+  });
+  return { symbols, finviz };
 }
 
 function scoreCandidate(input: {
@@ -388,6 +454,68 @@ function scoreCandidate(input: {
   };
 }
 
+function sourceLabel(sources: TradeSetupSources): string {
+  return [sources.quoteSource, sources.futuresSource, sources.breadthSource]
+    .filter((item): item is string => Boolean(item))
+    .join(" + ");
+}
+
+function withEnvelope(
+  response: BestTradesTodayResponse,
+  extras: {
+    cached: boolean;
+    cachedAt: string | null;
+    dataFreshness: DataFreshness;
+    elapsedMs: number;
+    partial?: boolean;
+  },
+): BestTradesTodayResponse {
+  const warnings = [...new Set(response.sourceWarnings)];
+  return {
+    ...response,
+    source: response.source ?? sourceLabel(response.sources),
+    warnings,
+    sourceWarnings: warnings,
+    cached: extras.cached,
+    cachedAt: extras.cachedAt,
+    dataFreshness: extras.dataFreshness,
+    elapsedMs: extras.elapsedMs,
+    partial: extras.partial ?? response.partial ?? false,
+  };
+}
+
+function failureResponse(input: {
+  timeframe: TradeTimeframe;
+  riskTolerance: RiskTolerance;
+  stage: string;
+  elapsedMs: number;
+  error: string;
+}): BestTradesTodayResponse {
+  const warning = `get_best_trades_today failed during ${input.stage} after ${input.elapsedMs}ms: ${input.error}`;
+  return {
+    timestamp: new Date().toISOString(),
+    disclaimer: TRADING_DISCLAIMER,
+    timeframe: input.timeframe,
+    riskTolerance: input.riskTolerance,
+    marketCondition: "choppy",
+    actionWindow: "avoid",
+    candidateCount: 0,
+    source: "none",
+    sources: {},
+    dataFreshness: "stale",
+    sourceWarnings: [warning],
+    warnings: [warning],
+    results: [],
+    summary: warning,
+    partial: false,
+    cached: false,
+    cachedAt: null,
+    elapsedMs: input.elapsedMs,
+    error: input.error,
+    failingStage: input.stage,
+  };
+}
+
 export async function getBestTradesToday(input: {
   symbols?: string[];
   maxResults?: number;
@@ -398,17 +526,72 @@ export async function getBestTradesToday(input: {
   const maxResults = input.maxResults ?? 10;
   const timeframe = input.timeframe ?? "swing_1_5_days";
   const riskTolerance = input.riskTolerance ?? "balanced";
-  const cacheKey = `tool:best-trades:${JSON.stringify({ ...input, maxResults })}`;
+  const cacheKey = `tool:best-trades:${JSON.stringify({ ...input, maxResults, timeframe, riskTolerance })}`;
+  const started = Date.now();
 
-  return getCached(cacheKey, CACHE_TTL.MARKET_DATA_MS, async () => {
+  const fresh = freshResults.get(cacheKey);
+  if (fresh && Date.now() - fresh.storedAt < CACHE_TTL.MARKET_DATA_MS) {
+    const elapsedMs = Date.now() - started;
+    logger.info("[best_trades] total", {
+      durationMs: elapsedMs,
+      cached: true,
+      results: fresh.data.results.length,
+    });
+    return withEnvelope(fresh.data, {
+      cached: true,
+      cachedAt: new Date(fresh.storedAt).toISOString(),
+      dataFreshness: "cached",
+      elapsedMs,
+      partial: fresh.data.partial,
+    });
+  }
+
+  let stage = "universe";
+  try {
+    const deadlineAt = started + TIME_BUDGET_MS;
     const sourceWarnings: string[] = [];
-    const symbols = await buildCandidateUniverse({
+    const stageDurations: Array<{ stage: string; durationMs: number }> = [];
+    const universeStarted = Date.now();
+    const universe = await buildCandidateUniverse({
       symbols: input.symbols,
       sourceWarnings,
     });
+    const symbols = universe.symbols;
+    stageDurations.push({ stage: "universe", durationMs: Date.now() - universeStarted });
+    logger.info("[best_trades] stage", {
+      stage: "universe",
+      durationMs: stageDurations.at(-1)!.durationMs,
+      symbols: symbols.length,
+    });
 
-    const { market, symbolAnalyses, warnings } = await loadTradingContext(symbols);
+    stage = "trading_context";
+    const contextStarted = Date.now();
+    const { market, symbolAnalyses, warnings } = await loadTradingContext(symbols, {
+      quotes: {
+        finvizSnapshot: universe.finviz?.data ?? null,
+        deadlineAt,
+        concurrency: QUOTE_CONCURRENCY,
+        perCallTimeoutMs: QUOTE_TIMEOUT_MS,
+        skipCorroboration: true,
+      },
+    });
+    stageDurations.push({ stage: "trading_context", durationMs: Date.now() - contextStarted });
+    logger.info("[best_trades] stage", {
+      stage: "trading_context",
+      durationMs: stageDurations.at(-1)!.durationMs,
+      analyses: symbolAnalyses.size,
+    });
     sourceWarnings.push(...warnings, ...market.warnings);
+
+    const budgetHit = Date.now() >= deadlineAt;
+    const skipped = sourceWarnings.filter((warning) =>
+      /time budget|timed out/i.test(warning),
+    );
+    if (budgetHit && skipped.length === 0) {
+      sourceWarnings.push(
+        "Stopped after the 20s time budget. Returning candidates scored so far.",
+      );
+    }
 
     const marketSession = detectMarketSession();
     const marketCondition = classifyMarketCondition({
@@ -422,9 +605,11 @@ export async function getBestTradesToday(input: {
       ? portfolioFromAccountContext(input.accountContext)
       : null;
     const heldSymbols = new Set(
-      portfolio?.equityPositions.map((p) => p.symbol.toUpperCase()) ?? [],
+      portfolio?.equityPositions.map((position) => position.symbol.toUpperCase()) ?? [],
     );
 
+    stage = "scoring";
+    const scoringStarted = Date.now();
     const scored: BestTradeCandidate[] = [];
     for (const symbol of symbols) {
       const analysis = symbolAnalyses.get(symbol);
@@ -443,7 +628,15 @@ export async function getBestTradesToday(input: {
         scored.push(candidate);
       }
     }
+    stageDurations.push({ stage: "scoring", durationMs: Date.now() - scoringStarted });
+    logger.info("[best_trades] stage", {
+      stage: "scoring",
+      durationMs: stageDurations.at(-1)!.durationMs,
+      scored: scored.length,
+    });
 
+    stage = "response";
+    const responseStarted = Date.now();
     scored.sort((a, b) => b.convictionScore - a.convictionScore);
     const results = scored.slice(0, maxResults).map((item, index) => ({
       ...item,
@@ -455,24 +648,84 @@ export async function getBestTradesToday(input: {
         ? buildPortfolioRotationPlan({ portfolio, results, heldSymbols })
         : undefined;
 
+    const partial = budgetHit || skipped.length > 0;
     const top = results[0];
     const summary = top
       ? `Top candidate: ${top.symbol} (${top.convictionScore}/100, ${top.setupType}). ${actionWindow} action window. ${TRADING_DISCLAIMER}`
       : `No high-conviction candidates found in current market conditions. ${TRADING_DISCLAIMER}`;
 
-    return {
-      timestamp: new Date().toISOString(),
-      disclaimer: TRADING_DISCLAIMER,
+    const elapsedMs = Date.now() - started;
+    const response = withEnvelope(
+      {
+        timestamp: new Date().toISOString(),
+        disclaimer: TRADING_DISCLAIMER,
+        timeframe,
+        riskTolerance,
+        marketCondition,
+        actionWindow,
+        candidateCount: symbols.length,
+        sources: market.sources,
+        sourceWarnings,
+        results,
+        portfolioRotationPlan,
+        summary,
+        partial,
+      },
+      {
+        cached: false,
+        cachedAt: null,
+        dataFreshness: partial ? "stale" : "fresh",
+        elapsedMs,
+        partial,
+      },
+    );
+    logger.info("[best_trades] stage", {
+      stage: "response",
+      durationMs: Date.now() - responseStarted,
+      results: results.length,
+      partial,
+    });
+    const slowest = stageDurations.reduce((best, item) =>
+      item.durationMs > best.durationMs ? item : best,
+    );
+    logger.info("[best_trades] total", {
+      durationMs: elapsedMs,
+      symbols: symbols.length,
+      results: results.length,
+      partial,
+      slowestStage: slowest.stage,
+      slowestMs: slowest.durationMs,
+    });
+
+    const stored = { data: response, storedAt: Date.now() };
+    freshResults.set(cacheKey, stored);
+    lastGoodResults.set(cacheKey, stored);
+    return response;
+  } catch (error) {
+    const elapsedMs = Date.now() - started;
+    const message = error instanceof Error ? error.message : String(error);
+    logger.error("[best_trades] failed", { stage, elapsedMs, error: message });
+    const previous = lastGoodResults.get(cacheKey);
+    if (previous) {
+      const warning = `Fresh computation failed during ${stage} after ${elapsedMs}ms (${message}). Returning the last cached result.`;
+      const warnings = [...new Set([...(previous.data.warnings ?? previous.data.sourceWarnings), warning])];
+      return withEnvelope(
+        { ...previous.data, sourceWarnings: warnings, warnings },
+        {
+          cached: true,
+          cachedAt: new Date(previous.storedAt).toISOString(),
+          dataFreshness: "cached",
+          elapsedMs,
+          partial: previous.data.partial,
+        },
+      );
+    }
+    return failureResponse({
       timeframe,
       riskTolerance,
-      marketCondition,
-      actionWindow,
-      candidateCount: symbols.length,
-      sources: market.sources,
-      sourceWarnings: [...new Set(sourceWarnings)],
-      results,
-      portfolioRotationPlan,
-      summary,
-    };
-  });
+      stage,
+      elapsedMs,
+      error: message,
+    });
+  }
 }

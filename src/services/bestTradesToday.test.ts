@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { buildPortfolioRotationPlan } from "./portfolioRotation.js";
 import { portfolioFromAccountContext } from "./portfolio.js";
+import { selectUniverseSymbols } from "./bestTradesToday.js";
 import type { BestTradeCandidate } from "../types/trading.js";
 
 function mockCandidate(
@@ -38,6 +39,32 @@ function mockCandidate(
     invalidationConditions: ["Breaks below stop"],
   };
 }
+
+describe("best trades universe", () => {
+  it("keeps the 40 highest-volume movers", () => {
+    const movers = Array.from({ length: 60 }, (_, index) => ({
+      symbol: `S${index}`,
+      volume: 1000 - index,
+      changePercent: index,
+    }));
+    const selected = selectUniverseSymbols(movers, 40);
+    assert.equal(selected.length, 40);
+    assert.equal(selected[0], "S0");
+    assert.equal(selected[39], "S39");
+    assert.equal(selected.includes("S40"), false);
+  });
+
+  it("breaks volume ties with absolute momentum", () => {
+    const selected = selectUniverseSymbols(
+      [
+        { symbol: "LOW", volume: 10, changePercent: 0.2 },
+        { symbol: "HIGH", volume: 10, changePercent: -4 },
+      ],
+      1,
+    );
+    assert.deepEqual(selected, ["HIGH"]);
+  });
+});
 
 describe("portfolio and rotation", () => {
   it("portfolioFromAccountContext builds snapshot from connector data", () => {

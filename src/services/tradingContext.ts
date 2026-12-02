@@ -1,5 +1,5 @@
 import { safeFetchFinvizHomepage } from "./finviz.js";
-import { fetchQuotes } from "./quotes.js";
+import { fetchQuotes, type FetchQuotesOptions } from "./quotes.js";
 import {
   computeMarketBias,
   computeSemiconductorStrength,
@@ -10,6 +10,7 @@ import {
 import { getFutures } from "./marketData.js";
 import { emptyBreadth, SEMICONDUCTOR_SYMBOLS } from "../types/market.js";
 import type { MarketAnalysisBundle, SymbolAnalysisInput } from "./tradeAnalysis.js";
+import { logger } from "../utils/logger.js";
 
 interface FinvizSnapshotLists {
   topGainers: { symbol: string }[];
@@ -28,18 +29,34 @@ function finvizListsForSymbol(symbol: string, snapshot: FinvizSnapshotLists): st
   return lists;
 }
 
-export async function loadTradingContext(symbols: string[]): Promise<{
+export async function loadTradingContext(
+  symbols: string[],
+  options?: { quotes?: FetchQuotesOptions },
+): Promise<{
   market: MarketAnalysisBundle;
   symbolAnalyses: Map<string, SymbolAnalysisInput>;
   warnings: string[];
 }> {
   const warnings: string[] = [];
+  const contextStarted = Date.now();
+  let stageStarted = Date.now();
   const finviz = await safeFetchFinvizHomepage();
+  logger.info("[best_trades] stage", {
+    stage: "context_finviz",
+    durationMs: Date.now() - stageStarted,
+    ok: Boolean(finviz.data),
+  });
   if (finviz.warning) {
     warnings.push(finviz.warning);
   }
 
+  stageStarted = Date.now();
   const futuresResult = await getFutures();
+  logger.info("[best_trades] stage", {
+    stage: "context_futures",
+    durationMs: Date.now() - stageStarted,
+    source: futuresResult.source,
+  });
   warnings.push(...(futuresResult.warnings ?? []));
 
   const breadth = finviz.data?.breadth ?? emptyBreadth();
@@ -54,8 +71,19 @@ export async function loadTradingContext(symbols: string[]): Promise<{
     ]),
   ];
 
+  stageStarted = Date.now();
   const quoteResult = await fetchQuotes(quoteSymbols, {
-    finvizSnapshot: finviz.data ?? null,
+    finvizSnapshot: options?.quotes?.finvizSnapshot ?? finviz.data ?? null,
+    deadlineAt: options?.quotes?.deadlineAt,
+    concurrency: options?.quotes?.concurrency,
+    perCallTimeoutMs: options?.quotes?.perCallTimeoutMs,
+    skipCorroboration: options?.quotes?.skipCorroboration,
+  });
+  logger.info("[best_trades] stage", {
+    stage: "context_quotes",
+    durationMs: Date.now() - stageStarted,
+    requested: quoteSymbols.length,
+    resolved: quoteResult.coverage.resolved,
   });
   warnings.push(...quoteResult.warnings);
 
@@ -105,6 +133,13 @@ export async function loadTradingContext(symbols: string[]): Promise<{
     },
     warnings,
   };
+
+  logger.info("[best_trades] stage", {
+    stage: "context_total",
+    durationMs: Date.now() - contextStarted,
+    symbols: symbols.length,
+    analyses: symbolAnalyses.size,
+  });
 
   return { market, symbolAnalyses, warnings };
 }
