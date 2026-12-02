@@ -28,10 +28,33 @@ export interface YahooOptionsBlock {
   puts?: YahooOptionContract[];
 }
 
+export interface YahooOptionsQuote {
+  /** yfinance fast_info["last_price"]. Not regularMarketPreviousClose. */
+  regularMarketPrice?: number;
+  regularMarketPreviousClose?: number;
+  preMarketPrice?: number;
+  postMarketPrice?: number;
+}
+
 export interface YahooOptionsResult {
   expirationDates?: number[];
-  quote?: { regularMarketPrice?: number };
+  quote?: YahooOptionsQuote;
   options?: YahooOptionsBlock[];
+}
+
+/**
+ * Live underlying price. Equivalent to yfinance `ticker.fast_info["last_price"]`,
+ * which is Yahoo `regularMarketPrice` — not the previous close and not the
+ * last daily bar, which can still be the prior session.
+ */
+export function yahooLastPrice(
+  result: YahooOptionsResult | null | undefined,
+): number | null {
+  const price = result?.quote?.regularMarketPrice;
+  if (typeof price !== "number" || !Number.isFinite(price) || price <= 0) {
+    return null;
+  }
+  return price;
 }
 
 interface YahooOptionsResponse {

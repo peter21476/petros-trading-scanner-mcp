@@ -552,7 +552,7 @@ export function registerTools(server: McpServer): void {
     "get_iv_rank",
     {
       description:
-        "Compute IV rank and IV percentile vs 52-week historical volatility range. Indicates whether options are cheap or expensive. Read-only.",
+        "Compare validated at-the-money implied volatility with 30-day historical volatility. Returns current IV when option quotes are reliable, the IV-to-HV ratio, and where current HV sits in its own history (historical volatility, not an IV rank). Read-only.",
       inputSchema: {
         symbols: ivRankInputSchema.shape.symbols,
         lookback_days: ivRankInputSchema.shape.lookback_days,

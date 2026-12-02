@@ -348,19 +348,28 @@ export interface AnalyzeOptionsChainResponse {
   error?: string;
 }
 
+export type IvConfidence = "high" | "low";
+
 export interface SymbolIvRank {
   symbol: string;
-  currentPrice?: number;
+  /** Live underlying price (Yahoo regularMarketPrice / yfinance fast_info last_price). */
+  currentPrice?: number | null;
+  /** Average ATM implied volatility in percent. Null when quotes fail validation. */
   currentIV?: number | null;
   currentHV30?: number;
+  /** currentIV / currentHV30. Null when IV is missing or HV is zero. */
   ivVsHvRatio?: number | null;
-  ivRank?: number | null;
-  ivPercentile?: number | null;
-  hv52wHigh?: number;
-  hv52wLow?: number;
-  interpretation?: string;
-  expectedMove30d?: number | null;
-  expectedMovePct30d?: number | null;
+  /**
+   * Percentile of currentHV30 inside its own lookback history (default 1 year).
+   * Historical volatility, not an IV rank or IV percentile.
+   */
+  hvPercentile1y?: number | null;
+  contractsUsed?: number;
+  expirationUsed?: string | null;
+  /** "high" at 8+ valid contracts, "low" at 4–7, otherwise null. */
+  confidence?: IvConfidence | null;
+  /** price * (IV/100) * sqrt(daysToExpiration / 365). Null when IV is invalid. */
+  expectedMove?: number | null;
   recommendation?: string;
   error?: string;
 }

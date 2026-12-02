@@ -58,39 +58,162 @@ export function interpretContract(
   );
 }
 
-export function interpretIvRank(rank: number | null): string {
-  if (rank == null) {
-    return "unknown";
-  }
-  if (rank >= 80) {
-    return "very_high — options are EXPENSIVE, consider selling premium or avoiding buying";
-  }
-  if (rank >= 50) {
-    return "high — options are above average cost, buy carefully";
-  }
-  if (rank >= 30) {
-    return "moderate — options are fairly priced";
-  }
-  if (rank >= 10) {
-    return "low — options are CHEAP, good time to buy";
-  }
-  return "very_low — options are very cheap, strong buy signal for premium buyers";
+/** Decimal IV below this is a stale or unusable Yahoo quote (about 5%). */
+export const MIN_RELIABLE_IMPLIED_VOL = 0.05;
+
+/** Strikes within this fraction of spot count as at-the-money. */
+export const ATM_STRIKE_BAND = 0.03;
+
+export const MIN_IV_CONTRACTS = 4;
+
+export const IV_UNRELIABLE_WARNING =
+  "Implied volatility unavailable or unreliable, likely market closed or stale quotes";
+
+export const IV_INSUFFICIENT_RECOMMENDATION =
+  "Insufficient data. Do not use for trading decisions.";
+
+export type IvSampleConfidence = "high" | "low" | null;
+
+export interface ExpirationCandidate {
+  expiration: string;
+  daysToExpiration: number;
 }
 
-export function ivRecommendation(ivRank: number | null): string {
-  if (ivRank == null) {
-    return "Insufficient data to recommend";
+export interface AtmIvSample {
+  currentIV: number | null;
+  contractsUsed: number;
+  confidence: IvSampleConfidence;
+}
+
+/**
+ * Soonest expiration inside the window. Does not fall through to a nearer
+ * expiration outside the window (the old 7+ day rule).
+ */
+export function firstExpirationInWindow<T extends ExpirationCandidate>(
+  expirations: T[],
+  minDays = 14,
+  maxDays = 45,
+): T | null {
+  const matches = expirations
+    .filter(
+      (item) =>
+        item.daysToExpiration >= minDays && item.daysToExpiration <= maxDays,
+    )
+    .sort((a, b) => a.daysToExpiration - b.daysToExpiration);
+  return matches[0] ?? null;
+}
+
+/**
+ * ATM contract with a usable quote. Near-zero Yahoo IV (premarket, after hours,
+ * stale chains) is rejected, as are locked markets with no bid/ask or no size.
+ */
+export function isReliableAtmContract(
+  contract: YahooOptionContract,
+  underlyingPrice: number,
+): boolean {
+  const strike = contract.strike;
+  const iv = contract.impliedVolatility;
+  if (
+    underlyingPrice <= 0 ||
+    strike == null ||
+    iv == null ||
+    !Number.isFinite(strike) ||
+    !Number.isFinite(iv)
+  ) {
+    return false;
   }
-  if (ivRank >= 80) {
-    return "Avoid buying options — you are overpaying. Consider waiting for IV to drop or use spreads to reduce cost.";
+  if (iv < MIN_RELIABLE_IMPLIED_VOL) {
+    return false;
   }
-  if (ivRank >= 50) {
-    return "Options are above average cost. If buying, use defined-risk spreads rather than naked long options.";
+  if (contract.bid == null || contract.bid <= 0 || contract.ask == null || contract.ask <= 0) {
+    return false;
   }
-  if (ivRank >= 30) {
-    return "Options are fairly priced. Buying single-leg options is reasonable with a clear directional thesis.";
+  const volume = contract.volume ?? 0;
+  const openInterest = contract.openInterest ?? 0;
+  if (!(volume > 0 || openInterest > 0)) {
+    return false;
   }
-  return "Options are cheap — good environment for buying calls or puts outright. IV likely to expand in your favor.";
+  if (
+    strike < underlyingPrice * (1 - ATM_STRIKE_BAND) ||
+    strike > underlyingPrice * (1 + ATM_STRIKE_BAND)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function ivSampleConfidence(contractsUsed: number): IvSampleConfidence {
+  if (contractsUsed >= 8) {
+    return "high";
+  }
+  if (contractsUsed >= MIN_IV_CONTRACTS) {
+    return "low";
+  }
+  return null;
+}
+
+/** Average validated ATM IV in percent. Null unless at least 4 contracts qualify. */
+export function summarizeReliableAtmIv(
+  contracts: YahooOptionContract[],
+  underlyingPrice: number,
+): AtmIvSample {
+  const valid = contracts.filter((contract) =>
+    isReliableAtmContract(contract, underlyingPrice),
+  );
+  const contractsUsed = valid.length;
+  const confidence = ivSampleConfidence(contractsUsed);
+  if (confidence == null) {
+    return { currentIV: null, contractsUsed, confidence: null };
+  }
+  const averageDecimal =
+    valid.reduce((sum, contract) => sum + (contract.impliedVolatility ?? 0), 0) /
+    contractsUsed;
+  return {
+    currentIV: Number((averageDecimal * 100).toFixed(2)),
+    contractsUsed,
+    confidence,
+  };
+}
+
+/**
+ * Neutral IV-versus-realized comparison. Only emitted when confidence is set
+ * and the ratio exists. Never a buy or sell signal.
+ */
+export function ivVsHvRecommendation(
+  ivVsHvRatio: number | null,
+  confidence: IvSampleConfidence,
+): string {
+  if (confidence == null || ivVsHvRatio == null) {
+    return IV_INSUFFICIENT_RECOMMENDATION;
+  }
+  if (ivVsHvRatio > 1) {
+    return "IV above recent realized volatility";
+  }
+  if (ivVsHvRatio < 1) {
+    return "IV below recent realized volatility";
+  }
+  return "IV in line with recent realized volatility";
+}
+
+/** Dollar move implied by IV through the selected expiration. Uses a 365-day year. */
+export function expectedMoveFromIv(
+  price: number,
+  ivPercent: number,
+  daysToExpiration: number,
+): number | null {
+  if (
+    price <= 0 ||
+    ivPercent <= 0 ||
+    daysToExpiration <= 0 ||
+    !Number.isFinite(price) ||
+    !Number.isFinite(ivPercent) ||
+    !Number.isFinite(daysToExpiration)
+  ) {
+    return null;
+  }
+  return Number(
+    (price * (ivPercent / 100) * Math.sqrt(daysToExpiration / 365)).toFixed(2),
+  );
 }
 
 /** Annualized 30-day historical volatility from daily closes (%). */
