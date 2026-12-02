@@ -14,6 +14,15 @@ import {
   type YahooQuote,
 } from "../types/market.js";
 import { confidenceFromQuote } from "../utils/quoteConfidence.js";
+import { detectMarketSession } from "../utils/marketSession.js";
+import {
+  capConfidenceForStaleSession,
+  prefixPriorSession,
+  PRIOR_SESSION_CONFIDENCE_WARNING,
+  PRIOR_SESSION_SUMMARY,
+  quoteSession,
+  resolveSessionQuote,
+} from "../utils/sessionQuote.js";
 
 export type MarketBias = "bullish" | "neutral" | "bearish";
 
@@ -36,6 +45,9 @@ export interface SemiconductorStrength {
   bias: MarketBias;
   confidence: number;
   symbolDetails: SemiconductorSymbolDetail[];
+  sessionLabel: string;
+  asOf: string | null;
+  usingPriorSession: boolean;
 }
 
 function clampScore(value: number): number {
@@ -117,54 +129,78 @@ export function computeSemiconductorStrength(
   quotes: Map<string, YahooQuote>,
   majorNews: SnapshotStock[],
 ): SemiconductorStrength {
-  const leaderSymbols: string[] = [];
-  const laggardSymbols: string[] = [];
-  const leaders: string[] = [];
-  const laggards: string[] = [];
   const symbolDetails: SemiconductorSymbolDetail[] = [];
-  let positiveCount = 0;
-  let totalChecked = 0;
-  let scoreSum = 0;
+  const phase = quoteSession(detectMarketSession());
 
   const majorNewsMap = new Map(
     majorNews.map((item) => [item.symbol.toUpperCase(), item]),
   );
 
-  for (const symbol of SEMICONDUCTOR_SYMBOLS) {
+  const rows = SEMICONDUCTOR_SYMBOLS.map((symbol) => {
     const quote = quotes.get(symbol);
-    const newsItem = majorNewsMap.get(symbol);
-    const newsChange = newsItem?.changePercent ?? null;
-    const changePercent =
-      quote?.preMarketChangePercent ??
-      quote?.changePercent ??
-      newsChange ??
-      null;
-
-    const dataSource = quote?.source
-      ?? (newsChange != null ? "Finviz major news" : "unavailable");
-
-    symbolDetails.push({
+    const view = resolveSessionQuote(quote);
+    const newsChange = majorNewsMap.get(symbol)?.changePercent ?? null;
+    const sessionChangePercent = view.sessionChangePercent ?? newsChange;
+    const premarketChangePercent = view.premarketChangePercent;
+    const currentChange = view.usingPriorSession ? null : view.changePercent;
+    return {
       symbol,
-      changePercent,
-      dataSource,
+      view,
+      sessionChangePercent,
+      premarketChangePercent,
+      currentChange,
+      dataSource: quote?.source ?? (newsChange != null ? "Finviz major news" : "unavailable"),
+    };
+  });
+
+  const currentRows = rows.filter((row) => row.currentChange != null);
+  const usingPriorSession = currentRows.length === 0 && phase !== "closed";
+  const scored = currentRows.length > 0
+    ? currentRows
+    : rows.filter((row) => (row.sessionChangePercent ?? row.view.changePercent) != null);
+
+  const scoredMoves = scored
+    .map((row) => ({
+      symbol: row.symbol,
+      changePercent: (currentRows.length > 0
+        ? row.currentChange
+        : (row.sessionChangePercent ?? row.view.changePercent)) as number,
+    }))
+    .sort((a, b) => b.changePercent - a.changePercent);
+
+  for (const row of rows) {
+    const scoredMove = scoredMoves.find((item) => item.symbol === row.symbol);
+    const showPriorAsCurrent = usingPriorSession && scoredMove != null;
+    symbolDetails.push({
+      symbol: row.symbol,
+      changePercent: showPriorAsCurrent
+        ? scoredMove.changePercent
+        : (row.currentChange ?? null),
+      sessionChangePercent: row.sessionChangePercent,
+      premarketChangePercent: row.premarketChangePercent,
+      dataSource: row.view.usingPriorSession && !usingPriorSession
+        ? `${row.dataSource} prior session`
+        : row.dataSource,
     });
-
-    if (changePercent == null) {
-      continue;
-    }
-
-    totalChecked += 1;
-    scoreSum += changePercent;
-
-    if (changePercent > 0) {
-      positiveCount += 1;
-      leaderSymbols.push(symbol);
-      leaders.push(`${symbol} +${changePercent.toFixed(2)}%`);
-    } else if (changePercent < 0) {
-      laggardSymbols.push(symbol);
-      laggards.push(`${symbol} ${changePercent.toFixed(2)}%`);
-    }
   }
+
+  const leaderMoves = scoredMoves.filter((row) => row.changePercent > 0);
+  const laggardMoves = [...scoredMoves]
+    .filter((row) => row.changePercent < 0)
+    .sort((a, b) => a.changePercent - b.changePercent);
+  const leaderSymbols = leaderMoves.map((row) => row.symbol);
+  const laggardSymbols = laggardMoves.map((row) => row.symbol);
+  const leaders = leaderMoves.map((row) => `${row.symbol} +${row.changePercent.toFixed(2)}%`);
+  const laggards = laggardMoves.map((row) => `${row.symbol} ${row.changePercent.toFixed(2)}%`);
+  const positiveCount = leaderMoves.length;
+  const totalChecked = scoredMoves.length;
+  const scoreSum = scoredMoves.reduce((sum, row) => sum + row.changePercent, 0);
+  const asOf = rows
+    .map((row) => row.view.priceAsOf)
+    .filter((value): value is string => value != null)
+    .sort()
+    .at(-1) ?? null;
+  const sessionLabel = usingPriorSession ? "prior-session close" : phase;
 
   let strength: SemiconductorStrength["strength"] = "mixed";
   if (positiveCount >= 5) {
@@ -191,9 +227,9 @@ export function computeSemiconductorStrength(
     bias = "bearish";
   }
 
-  const confidence = computeBiasConfidence(
-    sectorScore,
-    positiveCount + laggardSymbols.length,
+  const confidence = capConfidenceForStaleSession(
+    computeBiasConfidence(sectorScore, positiveCount + laggardSymbols.length),
+    usingPriorSession,
   );
 
   return {
@@ -208,20 +244,24 @@ export function computeSemiconductorStrength(
     bias,
     confidence,
     symbolDetails,
+    sessionLabel,
+    asOf,
+    usingPriorSession,
   };
 }
 
 export function buildSemiconductorSummary(strength: SemiconductorStrength): string {
+  let summary: string;
   if (strength.strength === "strong") {
-    return `Semiconductors outperforming market with ${strength.positiveCount}/${strength.totalChecked} tracked names positive.`;
+    summary = `Semiconductors outperforming market with ${strength.positiveCount}/${strength.totalChecked} tracked names positive.`;
+  } else if (strength.strength === "weak") {
+    summary = `Semiconductor weakness with ${strength.laggardSymbols.length}/${strength.totalChecked} tracked names negative.`;
+  } else if (strength.leaderSymbols.length > 0) {
+    summary = `Mixed semiconductor tape; leaders include ${strength.leaderSymbols.slice(0, 3).join(", ")}.`;
+  } else {
+    summary = "Semiconductor strength mixed with limited live quote coverage.";
   }
-  if (strength.strength === "weak") {
-    return `Semiconductor weakness with ${strength.laggardSymbols.length}/${strength.totalChecked} tracked names negative.`;
-  }
-  if (strength.leaderSymbols.length > 0) {
-    return `Mixed semiconductor tape; leaders include ${strength.leaderSymbols.slice(0, 3).join(", ")}.`;
-  }
-  return "Semiconductor strength mixed with limited live quote coverage.";
+  return prefixPriorSession(summary, strength.usingPriorSession);
 }
 
 export function toSemiconductorStrengthResponse(
@@ -229,16 +269,22 @@ export function toSemiconductorStrengthResponse(
   source: string,
   warnings: string[] = [],
 ): SemiconductorStrengthResponse {
+  const responseWarnings = [...warnings];
+  if (strength.usingPriorSession) {
+    responseWarnings.push(PRIOR_SESSION_SUMMARY);
+  }
   return {
     timestamp: new Date().toISOString(),
     source,
-    warnings,
+    warnings: responseWarnings,
     sectorScore: strength.sectorScore,
     bias: strength.bias,
     confidence: strength.confidence,
     leaders: strength.leaderSymbols,
     laggards: strength.laggardSymbols,
     summary: buildSemiconductorSummary(strength),
+    sessionLabel: strength.sessionLabel,
+    asOf: strength.asOf,
     symbols: strength.symbolDetails,
   };
 }
@@ -303,6 +349,7 @@ export function buildPortfolioNotes(input: {
     if (pnlPercent != null) {
       note += ` Position P/L: ${pnlPercent >= 0 ? "+" : ""}${pnlPercent}% vs cost basis.`;
     }
+    note = prefixPriorSession(note, input.semiconductorStrength.usingPriorSession);
 
     notes.push({
       symbol,
@@ -340,8 +387,8 @@ export function scoreWatchlistSymbol(input: {
   const reasons: string[] = [];
   const riskFlags: string[] = [];
 
-  const changePercent =
-    quote?.preMarketChangePercent ?? quote?.changePercent ?? null;
+  const sessionView = resolveSessionQuote(quote);
+  const changePercent = sessionView.changePercent;
 
   if (changePercent != null) {
     if (changePercent > 2) {
@@ -445,7 +492,13 @@ export function scoreWatchlistSymbol(input: {
 
   const dataFreshness = quote?.dataFreshness ?? "stale";
   const quoteValidated = quote?.quoteValidated ?? false;
-  const confidence = confidenceFromQuote(quote);
+  const confidence = capConfidenceForStaleSession(
+    confidenceFromQuote(quote),
+    sessionView.usingPriorSession,
+  );
+  if (sessionView.usingPriorSession) {
+    reasons.unshift(PRIOR_SESSION_SUMMARY);
+  }
 
   return {
     symbol: symbol.toUpperCase(),
@@ -453,12 +506,15 @@ export function scoreWatchlistSymbol(input: {
     bias,
     reasons,
     riskFlags,
-    price: quote?.price ?? null,
+    price: sessionView.price ?? quote?.price ?? null,
     changePercent,
+    sessionChangePercent: sessionView.sessionChangePercent,
+    premarketChangePercent: sessionView.premarketChangePercent,
+    usingPriorSession: sessionView.usingPriorSession,
     previousClose: quote?.previousClose ?? null,
     volume: quote?.volume ?? null,
     quoteSource: quote?.source ?? null,
-    asOf: quote?.asOf ?? null,
+    asOf: sessionView.priceAsOf ?? quote?.asOf ?? null,
     isDelayed: quote?.isDelayed ?? false,
     quoteValidated,
     dataFreshness,
@@ -514,8 +570,13 @@ export function buildSectorNotes(
   const techLabel =
     techPositive >= 3 ? "Strong" : techPositive <= 1 ? "Mixed/weak" : "Mixed";
 
+  const semiconductorNote = `${semiLabel} — ${semiconductorStrength.positiveCount}/${semiconductorStrength.totalChecked || SEMICONDUCTOR_SYMBOLS.length} tracked semis positive.${semiDetail}`;
+
   return {
-    semiconductors: `${semiLabel} — ${semiconductorStrength.positiveCount}/${semiconductorStrength.totalChecked || SEMICONDUCTOR_SYMBOLS.length} tracked semis positive.${semiDetail}`,
+    semiconductors: prefixPriorSession(
+      semiconductorNote,
+      semiconductorStrength.usingPriorSession,
+    ),
     technology: `${techLabel} — ${techPositive} mega-cap tech names positive in Finviz major news.`,
     energy: `${energyLabel} —${energyDetail}`,
   };
@@ -603,6 +664,9 @@ export function neutralSemiconductorStrength(): SemiconductorStrength {
     bias: "neutral",
     confidence: 50,
     symbolDetails: [],
+    sessionLabel: quoteSession(detectMarketSession()),
+    asOf: null,
+    usingPriorSession: false,
   };
 }
 
@@ -1032,13 +1096,24 @@ export function reviewPosition(input: {
     pnlPercent,
   });
 
-  const confidence = computePositionConfidence({
-    context,
-    signal: input.signal,
-    semiconductorStrength: input.semiconductorStrength,
-    marketBias: input.marketBias,
-    action,
-  });
+  const staleInputs =
+    input.signal.usingPriorSession === true ||
+    (context.sectorRelevance !== "none" && input.semiconductorStrength.usingPriorSession);
+  const confidence = capConfidenceForStaleSession(
+    computePositionConfidence({
+      context,
+      signal: input.signal,
+      semiconductorStrength: input.semiconductorStrength,
+      marketBias: input.marketBias,
+      action,
+    }),
+    staleInputs,
+  );
+  const warnings = [...(input.warnings ?? [])];
+  const phase = quoteSession(detectMarketSession());
+  if (staleInputs && (phase === "premarket" || phase === "regular")) {
+    warnings.push(PRIOR_SESSION_CONFIDENCE_WARNING);
+  }
 
   return {
     timestamp: new Date().toISOString(),
@@ -1048,7 +1123,7 @@ export function reviewPosition(input: {
     pnlPercent,
     action,
     confidence,
-    thesis,
+    thesis: prefixPriorSession(thesis, staleInputs),
     strengths,
     risks,
     signalScore: input.signal.score,
@@ -1066,6 +1141,6 @@ export function reviewPosition(input: {
     sectorStrength: buildSectorStrengthSection(context, input.semiconductorStrength),
     watchlistSignal: input.signal,
     sources: input.sources,
-    warnings: input.warnings,
+    warnings: warnings.length > 0 ? warnings : undefined,
   };
 }

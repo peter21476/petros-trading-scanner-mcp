@@ -13,7 +13,7 @@ import {
 import { fetchYahooSparkQuote, fetchYahooSparkQuotes } from "./yahooSpark.js";
 import type { FinvizHomepageData, ProviderTimestamps, SnapshotStock, SourceQuality, YahooQuote } from "../types/market.js";
 import { parseNumber, parsePercent, parseVolume, signedChange } from "../utils/parseNumber.js";
-import { getEasternDateKey, easternWallTimeToUtc } from "../utils/marketSession.js";
+import { detectMarketSession, getEasternDateKey, easternWallTimeToUtc } from "../utils/marketSession.js";
 import { finalizeQuote } from "../utils/quoteValidation.js";
 import {
   countBySourceQuality,
@@ -29,18 +29,22 @@ import { logger } from "../utils/logger.js";
 
 const QUOTE_RETRY_DELAY_MS = 400;
 
+interface NasdaqQuoteFields {
+  lastSalePrice?: string;
+  netChange?: string;
+  percentageChange?: string;
+  volume?: string;
+  lastTradeTimestamp?: string;
+  isRealTime?: boolean;
+}
+
 interface NasdaqQuoteResponse {
   data?: {
     symbol?: string;
     companyName?: string;
-    primaryData?: {
-      lastSalePrice?: string;
-      netChange?: string;
-      percentageChange?: string;
-      volume?: string;
-      lastTradeTimestamp?: string;
-      isRealTime?: boolean;
-    };
+    marketStatus?: string;
+    primaryData?: NasdaqQuoteFields;
+    secondaryData?: NasdaqQuoteFields;
   };
 }
 
@@ -107,6 +111,7 @@ async function fetchNasdaqQuote(
   );
 
   const primary = data?.data?.primaryData;
+  const secondary = data?.data?.secondaryData;
   if (!primary?.lastSalePrice) {
     return null;
   }
@@ -115,8 +120,17 @@ async function fetchNasdaqQuote(
   const changePercent = parsePercent(primary.percentageChange);
   const change = signedChange(primary.netChange);
   const volume = parseVolume(primary.volume ?? null);
+  const status = (data?.data?.marketStatus ?? "").toLowerCase();
+  const isPremarket = status.includes("pre");
+  const isAfterHours = status.includes("after");
+  const secondaryPrice = parseNumber(secondary?.lastSalePrice);
+  const secondaryPercent = parsePercent(secondary?.percentageChange);
   const previousClose =
-    price != null && change != null ? Number((price - change).toFixed(4)) : null;
+    (isPremarket || isAfterHours) && secondaryPrice != null
+      ? secondaryPrice
+      : price != null && change != null
+        ? Number((price - change).toFixed(4))
+        : secondaryPrice;
 
   if (price == null && changePercent == null) {
     return null;
@@ -131,8 +145,9 @@ async function fetchNasdaqQuote(
     change,
     changePercent,
     previousClose,
-    preMarketPrice: null,
-    preMarketChangePercent: changePercent,
+    preMarketPrice: isPremarket ? price : null,
+    preMarketChangePercent: isPremarket ? changePercent : null,
+    sessionChangePercent: isPremarket || isAfterHours ? secondaryPercent : changePercent,
     volume,
     shortName: data?.data?.companyName ?? symbol,
     source: "Nasdaq",
@@ -204,7 +219,8 @@ function buildFinvizQuoteIndex(
         changePercent,
         previousClose: null,
         preMarketPrice: null,
-        preMarketChangePercent: changePercent,
+        preMarketChangePercent: null,
+        sessionChangePercent: changePercent,
         volume: item.volume ?? existing?.volume ?? null,
         shortName: item.name ?? existing?.shortName ?? symbol,
         source: existing?.source
@@ -265,17 +281,31 @@ function mergeQuote(
   const chosen = preferPrimary ? primary : fallback;
   const other = preferPrimary ? fallback : primary;
 
-  const price = chosen.price ?? other.price;
-  const changePercent =
-    chosen.preMarketChangePercent ??
-    chosen.changePercent ??
-    other.preMarketChangePercent ??
-    other.changePercent ??
-    null;
-  const previousClose = chosen.previousClose ?? other.previousClose ?? null;
+  const premarketHolder =
+    chosen.preMarketPrice != null && chosen.preMarketPrice > 0
+      ? chosen
+      : other.preMarketPrice != null && other.preMarketPrice > 0
+        ? other
+        : null;
+  const sessionChangePercent =
+    chosen.sessionChangePercent ?? other.sessionChangePercent ?? null;
+  const usePremarket =
+    detectMarketSession() === "premarket" && premarketHolder != null;
 
-  let change = chosen.change ?? other.change ?? null;
-  if (change == null && price != null && previousClose != null) {
+  let price = usePremarket ? premarketHolder.preMarketPrice : (chosen.price ?? other.price);
+  let changePercent = usePremarket
+    ? (premarketHolder.preMarketChangePercent ?? premarketHolder.changePercent)
+    : (chosen.changePercent ?? other.changePercent);
+  const previousClose =
+    (usePremarket ? premarketHolder.previousClose : null) ??
+    chosen.previousClose ??
+    other.previousClose ??
+    null;
+
+  let change = usePremarket
+    ? premarketHolder.change
+    : (chosen.change ?? other.change ?? null);
+  if (price != null && previousClose != null) {
     change = Number((price - previousClose).toFixed(4));
   }
 
@@ -291,13 +321,13 @@ function mergeQuote(
       change,
       changePercent,
       previousClose,
-      preMarketPrice: chosen.preMarketPrice ?? other.preMarketPrice,
-      preMarketChangePercent:
-        chosen.preMarketChangePercent ?? other.preMarketChangePercent,
+      preMarketPrice: premarketHolder?.preMarketPrice ?? null,
+      preMarketChangePercent: premarketHolder?.preMarketChangePercent ?? null,
+      sessionChangePercent,
       volume: chosen.volume ?? other.volume,
       shortName: chosen.shortName ?? other.shortName,
       source: sourceQuality.source,
-      asOf: chosen.asOf ?? other.asOf ?? null,
+      asOf: (usePremarket ? premarketHolder.asOf : null) ?? chosen.asOf ?? other.asOf ?? null,
       isDelayed: chosen.isDelayed ?? other.isDelayed ?? false,
       multiSourceAgree: sourceQuality.multiSourceAgree,
       fallbackOnly: sourceQuality.fallbackOnly,
@@ -305,6 +335,58 @@ function mergeQuote(
       providerTimestamps,
     }),
   );
+}
+
+async function fillPremarketQuotes(
+  quotes: Map<string, YahooQuote>,
+  symbols: string[],
+  options: FetchQuotesOptions | undefined,
+  warnings: string[],
+): Promise<void> {
+  if (detectMarketSession() !== "premarket") {
+    return;
+  }
+
+  const missing = symbols.filter((symbol) => quotes.get(symbol)?.preMarketPrice == null);
+  if (missing.length === 0) {
+    return;
+  }
+  if (quoteBudgetExhausted(options)) {
+    warnings.push("Skipped premarket quote overlay after the time budget");
+    return;
+  }
+
+  const started = Date.now();
+  const concurrency = options?.concurrency ?? 8;
+  const skipped: string[] = [];
+  await mapWithConcurrency(missing, concurrency, async (symbol) => {
+    const timeoutMs = quoteTimeout(options);
+    if (timeoutMs < 200) {
+      skipped.push(symbol);
+      return;
+    }
+    const nasdaqQuote = await fetchNasdaqQuoteWithFallback(symbol, timeoutMs);
+    if (nasdaqQuote?.preMarketPrice == null) {
+      return;
+    }
+    const existing = quotes.get(symbol);
+    quotes.set(
+      symbol,
+      existing ? (mergeQuote(existing, nasdaqQuote) ?? nasdaqQuote) : nasdaqQuote,
+    );
+  });
+
+  if (skipped.length > 0) {
+    warnings.push(
+      `Skipped premarket quote overlay after the time budget: ${skipped.join(", ")}`,
+    );
+  }
+  logger.info("[quotes] stage", {
+    stage: "premarket_overlay",
+    durationMs: Date.now() - started,
+    symbols: missing.length,
+    skipped: skipped.length,
+  });
 }
 
 async function corroborateWithNasdaq(
@@ -320,6 +402,10 @@ async function corroborateWithNasdaq(
     }
 
     if (isNasdaqSource(existing.source) || isFinvizSource(existing.source)) {
+      continue;
+    }
+
+    if (detectMarketSession() === "premarket" && existing.preMarketPrice != null) {
       continue;
     }
 
@@ -445,7 +531,7 @@ export async function fetchQuotes(
     options?.deadlineAt != null ||
     options?.skipCorroboration === true ||
     options?.concurrency != null;
-  const cacheKey = `quotes:resolved:${unique.join(",")}:v2`;
+  const cacheKey = `quotes:resolved:${unique.join(",")}:v3`;
 
   const compute = async () => {
     const warnings: string[] = [];
@@ -686,6 +772,8 @@ export async function fetchQuotes(
         requested: unresolvedAfterBatch.length,
       });
     }
+
+    await fillPremarketQuotes(resolved, unique, options, warnings);
 
     if (options?.skipCorroboration || quoteBudgetExhausted(options)) {
       logger.info("[quotes] stage", {

@@ -57,61 +57,239 @@ async function fetchMarketWatchHtml(url: string): Promise<{
   }
 }
 
-function parseMoverTable(html: string, sectionTitle: string): MoverStock[] {
-  const $ = cheerio.load(html);
-  const movers: MoverStock[] = [];
+const MIN_PREMARKET_ROWS = 5;
+const MIN_PREMARKET_VOLUME = 5_000;
+const MIN_PREMARKET_PRICE = 2;
+const EXTREME_MOVE_PERCENT = 100;
+const EXTREME_MOVE_VOLUME = 100_000;
 
-  $("h2, h3, .heading, .element__heading").each((_, heading) => {
-    const title = $(heading).text().trim().toLowerCase();
-    if (!title.includes(sectionTitle.toLowerCase())) {
-      return;
+type PremarketSection = "leaders" | "laggards" | "mostActive";
+
+const SECTION_TITLES: Record<PremarketSection, string[]> = {
+  leaders: ["leaders", "top gainers", "gainers"],
+  laggards: ["laggards", "top losers", "losers"],
+  mostActive: ["most active", "most actives"],
+};
+
+export interface PremarketSectionSets {
+  leaders: MoverStock[];
+  laggards: MoverStock[];
+  mostActive: MoverStock[];
+}
+
+function cellText(
+  $: cheerio.CheerioAPI,
+  cell: Parameters<cheerio.CheerioAPI>[0],
+): string {
+  const clone = $(cell).clone();
+  clone.find("style, script").remove();
+  return clone.text().replace(/\s+/g, " ").trim();
+}
+
+function sectionForHeading(title: string): PremarketSection | null {
+  const normalized = title.replace(/\s+/g, " ").trim().toLowerCase();
+  for (const [section, titles] of Object.entries(SECTION_TITLES) as Array<
+    [PremarketSection, string[]]
+  >) {
+    if (titles.some((candidate) => normalized === candidate || normalized.startsWith(`${candidate} `))) {
+      return section;
     }
+  }
+  return null;
+}
 
-    const table = $(heading).nextAll("table").first();
-    table.find("tbody tr").each((__, row) => {
-      const symbol = $(row).find("a[href*='/investing/stock/']").first().text().trim();
-      if (!symbol) {
-        return;
+function headingForTable(
+  $: cheerio.CheerioAPI,
+  table: Parameters<cheerio.CheerioAPI>[0],
+): string {
+  let cursor = $(table);
+  for (let depth = 0; depth < 8 && cursor.length > 0; depth += 1) {
+    let previous = cursor.prev();
+    while (previous.length > 0) {
+      const nested = previous.find("h1, h2, h3, h4").last();
+      if (nested.length > 0) {
+        return nested.text().replace(/\s+/g, " ").trim();
       }
+      const tag = previous.prop("tagName") ?? "";
+      if (/^H[1-4]$/.test(tag)) {
+        return previous.text().replace(/\s+/g, " ").trim();
+      }
+      previous = previous.prev();
+    }
+    cursor = cursor.parent();
+  }
+  return "";
+}
 
-      const cells = $(row).find("td");
-      movers.push({
-        symbol,
-        name: $(row).find(".company-name, .table__cell--name").text().trim() || symbol,
-        price: parseNumber($(cells).eq(1).text()) ?? parseNumber($(cells).eq(2).text()),
-        change: signedChange($(cells).filter((_, cell) => $(cell).text().includes("%")).first().prev().text()),
-        changePercent: parsePercent($(cells).filter((_, cell) => $(cell).text().includes("%")).first().text()),
-        volume: parseVolume($(cells).last().text()),
-      });
+function roundVolume(volume: number | null): number | null {
+  return volume == null ? null : Math.round(volume);
+}
+
+function headerIndex(headers: string[], matches: (header: string) => boolean): number {
+  return headers.findIndex(matches);
+}
+
+function parseSectionTable(
+  $: cheerio.CheerioAPI,
+  table: Parameters<cheerio.CheerioAPI>[0],
+  section: PremarketSection,
+): MoverStock[] {
+  const headers = $(table)
+    .find("th")
+    .toArray()
+    .map((cell) => cellText($, cell).toLowerCase());
+  const symbolIdx = headerIndex(headers, (header) => header === "symbol" || header === "ticker");
+  const nameIdx = headerIndex(headers, (header) => header.includes("company") || header === "name");
+  const priceIdx = headerIndex(headers, (header) => header === "price" || header === "last");
+  const volumeIdx = headerIndex(headers, (header) => header.includes("volume") || header === "vol");
+  const percentIdx = headerIndex(
+    headers,
+    (header) => header.includes("%") || header.includes("percent"),
+  );
+  const changeIdx = headerIndex(
+    headers,
+    (header) =>
+      (header === "chg" || header === "change" || header === "net change") &&
+      !header.includes("%"),
+  );
+
+  if (priceIdx < 0 || percentIdx < 0 || symbolIdx < 0) {
+    logger.warn("[premarket] section headers missing expected columns", {
+      section,
+      headers,
     });
-  });
+    return [];
+  }
 
-  // Fallback: generic table parsing when headings differ
-  if (movers.length === 0) {
-    $("table tbody tr").each((_, row) => {
-      const link = $(row).find("a[href*='/investing/stock/']").first();
-      const symbol = link.text().trim();
+  const movers: MoverStock[] = [];
+  $(table)
+    .find("tbody tr")
+    .each((_, row) => {
+      const cells = $(row)
+        .find("td")
+        .toArray()
+        .map((cell) => cellText($, cell));
+      const symbol = (cells[symbolIdx] ?? "").split(/\s+/)[0]?.trim() ?? "";
       if (!symbol || symbol.length > 6) {
         return;
       }
-
-      const cells = $(row).find("td");
-      if (cells.length < 3) {
-        return;
-      }
-
       movers.push({
         symbol,
-        name: symbol,
-        price: parseNumber($(cells).eq(1).text()),
-        changePercent: parsePercent($(cells).eq(2).text()),
-        change: signedChange($(cells).eq(2).text()),
-        volume: parseVolume($(cells).eq(3).text()),
+        name: (nameIdx >= 0 ? cells[nameIdx] : symbol) || symbol,
+        price: parseNumber(cells[priceIdx]),
+        change: changeIdx >= 0 ? signedChange(cells[changeIdx]) : null,
+        changePercent: parsePercent(cells[percentIdx]),
+        volume: volumeIdx >= 0 ? roundVolume(parseVolume(cells[volumeIdx])) : null,
       });
     });
-  }
+
+  const sampleRow = $(table).find("tbody tr").first();
+  const sampleCells = sampleRow
+    .find("td")
+    .toArray()
+    .map((cell) => cellText($, cell));
+  logger.info("[premarket] section columns", {
+    section,
+    headers,
+    fields: {
+      symbol: headers[symbolIdx],
+      name: nameIdx >= 0 ? headers[nameIdx] : null,
+      price: headers[priceIdx],
+      volume: volumeIdx >= 0 ? headers[volumeIdx] : null,
+      change: changeIdx >= 0 ? headers[changeIdx] : null,
+      changePercent: headers[percentIdx],
+    },
+    firstRow: sampleCells,
+    parsed: movers[0] ?? null,
+  });
 
   return movers;
+}
+
+export function parseMarketWatchPremarketHtml(html: string): PremarketSectionSets {
+  const $ = cheerio.load(html);
+  const sections: PremarketSectionSets = {
+    leaders: [],
+    laggards: [],
+    mostActive: [],
+  };
+
+  $("table").each((_, table) => {
+    const section = sectionForHeading(headingForTable($, table));
+    if (!section) {
+      return;
+    }
+    sections[section].push(...parseSectionTable($, table, section));
+  });
+
+  return sections;
+}
+
+function symbolKey(rows: MoverStock[]): string {
+  return rows.map((row) => row.symbol.toUpperCase()).join(",");
+}
+
+function pricedRows(rows: MoverStock[]): MoverStock[] {
+  return rows.filter((row) => row.price != null && row.changePercent != null);
+}
+
+export function premarketSourceIsValid(sections: PremarketSectionSets): boolean {
+  const leaders = pricedRows(sections.leaders).filter((row) => (row.changePercent ?? 0) > 0);
+  const laggards = pricedRows(sections.laggards).filter((row) => (row.changePercent ?? 0) < 0);
+  const mostActive = pricedRows(sections.mostActive);
+  if (
+    leaders.length < MIN_PREMARKET_ROWS ||
+    laggards.length < MIN_PREMARKET_ROWS ||
+    mostActive.length < MIN_PREMARKET_ROWS
+  ) {
+    return false;
+  }
+  const leaderKey = symbolKey(leaders);
+  const laggardKey = symbolKey(laggards);
+  const activeKey = symbolKey(mostActive);
+  return leaderKey !== laggardKey && leaderKey !== activeKey && laggardKey !== activeKey;
+}
+
+export function applyPremarketFilters(
+  sections: PremarketSectionSets,
+  limit: number,
+): PremarketSectionSets & { dropped: number } {
+  let dropped = 0;
+  const keep = (row: MoverStock): boolean => {
+    if (row.price == null || row.price < MIN_PREMARKET_PRICE) {
+      dropped += 1;
+      return false;
+    }
+    const volume = row.volume ?? 0;
+    if (volume < MIN_PREMARKET_VOLUME) {
+      dropped += 1;
+      return false;
+    }
+    if (
+      row.changePercent != null &&
+      Math.abs(row.changePercent) > EXTREME_MOVE_PERCENT &&
+      volume <= EXTREME_MOVE_VOLUME
+    ) {
+      dropped += 1;
+      return false;
+    }
+    return true;
+  };
+
+  const leaders = sections.leaders
+    .filter((row) => keep(row) && (row.changePercent ?? 0) > 0)
+    .sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0))
+    .slice(0, limit);
+  const laggards = sections.laggards
+    .filter((row) => keep(row) && (row.changePercent ?? 0) < 0)
+    .sort((a, b) => (a.changePercent ?? 0) - (b.changePercent ?? 0))
+    .slice(0, limit);
+  const mostActive = sections.mostActive
+    .filter((row) => keep(row))
+    .sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
+    .slice(0, limit);
+
+  return { leaders, laggards, mostActive, dropped };
 }
 
 function isBlockedResponse(html: string): boolean {
@@ -134,7 +312,7 @@ export async function fetchMarketWatchPremarket(limit: number): Promise<{
     return { leaders: [], laggards: [], mostActive: [] };
   }
 
-  return getCached(`marketwatch:premarket:${limit}`, CACHE_TTL.MARKET_DATA_MS, async () => {
+  return getCached(`marketwatch:premarket:v2:${limit}`, CACHE_TTL.MARKET_DATA_MS, async () => {
     try {
       const { status, html } = await fetchMarketWatchHtml(PREMARKET_URL);
 
@@ -167,9 +345,10 @@ export async function fetchMarketWatchPremarket(limit: number): Promise<{
         };
       }
 
-      const leaders = parseMoverTable(html, "gainer").slice(0, limit);
-      const laggards = parseMoverTable(html, "loser").slice(0, limit);
-      const mostActive = parseMoverTable(html, "active").slice(0, limit);
+      const parsed = parseMarketWatchPremarketHtml(html);
+      const leaders = parsed.leaders;
+      const laggards = parsed.laggards;
+      const mostActive = parsed.mostActive;
 
       if (leaders.length === 0 && laggards.length === 0 && mostActive.length === 0) {
         return {
@@ -220,8 +399,9 @@ export function snapshotToMover(stock: {
   const changePercent = stock.changePercent ?? null;
   const price = stock.price ?? null;
   let change: number | null = null;
-  if (price != null && changePercent != null) {
-    change = Number(((price * changePercent) / 100).toFixed(4));
+  if (price != null && changePercent != null && changePercent !== -100) {
+    const previousClose = price / (1 + changePercent / 100);
+    change = Number((price - previousClose).toFixed(4));
   }
 
   return {

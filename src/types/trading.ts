@@ -197,6 +197,8 @@ export interface TradeSetupResponse {
   currentPrice: number | null;
   previousClose: number | null;
   changePercent: number | null;
+  sessionChangePercent?: number | null;
+  premarketChangePercent?: number | null;
   marketSession: MarketSession;
   dataFreshness: DataFreshness;
   quoteWarnings: string[];

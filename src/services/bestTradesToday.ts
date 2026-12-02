@@ -33,6 +33,7 @@ import type {
 } from "../types/trading.js";
 import { TRADING_DISCLAIMER } from "../types/trading.js";
 import { detectMarketSession } from "../utils/marketSession.js";
+import { prefixPriorSession } from "../utils/sessionQuote.js";
 import { logger } from "../utils/logger.js";
 
 const MEGA_CAP_TECH = ["AAPL", "MSFT", "GOOGL", "META", "AMZN", "NVDA"] as const;
@@ -650,9 +651,20 @@ export async function getBestTradesToday(input: {
 
     const partial = budgetHit || skipped.length > 0;
     const top = results[0];
-    const summary = top
-      ? `Top candidate: ${top.symbol} (${top.convictionScore}/100, ${top.setupType}). ${actionWindow} action window. ${TRADING_DISCLAIMER}`
-      : `No high-conviction candidates found in current market conditions. ${TRADING_DISCLAIMER}`;
+    const usingPriorSession =
+      market.semiconductorStrength.usingPriorSession ||
+      [...symbolAnalyses.values()].some((analysis) => analysis.signal.usingPriorSession);
+    if (usingPriorSession && (marketSession === "premarket" || marketSession === "regular")) {
+      sourceWarnings.push(
+        "Inputs are from the prior session while the market is open. Confidence capped at 50.",
+      );
+    }
+    const summary = prefixPriorSession(
+      top
+        ? `Top candidate: ${top.symbol} (${top.convictionScore}/100, ${top.setupType}). ${actionWindow} action window. ${TRADING_DISCLAIMER}`
+        : `No high-conviction candidates found in current market conditions. ${TRADING_DISCLAIMER}`,
+      usingPriorSession,
+    );
 
     const elapsedMs = Date.now() - started;
     const response = withEnvelope(

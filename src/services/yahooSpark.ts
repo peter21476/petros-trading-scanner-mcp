@@ -85,14 +85,22 @@ export function sparkMetaToQuote(meta: YahooSparkMeta): YahooQuote | null {
 
   const price = meta.preMarketPrice ?? meta.regularMarketPrice ?? null;
   const previousClose = meta.previousClose ?? meta.chartPreviousClose ?? null;
+  const regularPrice = meta.regularMarketPrice ?? null;
 
   let change: number | null = null;
   let changePercent: number | null = null;
   let preMarketChangePercent: number | null = null;
+  let sessionChangePercent: number | null = null;
 
   if (price != null && previousClose != null && previousClose !== 0) {
     change = Number((price - previousClose).toFixed(4));
     changePercent = Number(((change / previousClose) * 100).toFixed(4));
+  }
+
+  if (regularPrice != null && previousClose != null && previousClose !== 0) {
+    sessionChangePercent = Number(
+      (((regularPrice - previousClose) / previousClose) * 100).toFixed(4),
+    );
   }
 
   if (
@@ -122,6 +130,7 @@ export function sparkMetaToQuote(meta: YahooSparkMeta): YahooQuote | null {
     previousClose,
     preMarketPrice: meta.preMarketPrice ?? null,
     preMarketChangePercent,
+    sessionChangePercent,
     volume: meta.regularMarketVolume ?? null,
     shortName: meta.shortName ?? meta.longName ?? symbol,
     source: "Yahoo Finance",

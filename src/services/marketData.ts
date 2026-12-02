@@ -3,14 +3,22 @@ import {
   computeDataFreshness,
 } from "../utils/dataFreshness.js";
 import {
+  capConfidenceForStaleSession,
+  PRIOR_SESSION_CONFIDENCE_WARNING,
+  quoteSession,
+} from "../utils/sessionQuote.js";
+import { detectMarketSession } from "../utils/marketSession.js";
+import {
   computeWatchlistConfidence,
   countBySourceQuality,
 } from "../utils/quoteConfidence.js";
 import { CACHE_TTL, getCached } from "./cache.js";
 import { fetchFinvizEarnings, fetchFinvizHomepage, safeFetchFinvizHomepage } from "./finviz.js";
 import {
+  applyPremarketFilters,
   fetchMarketWatchPremarket,
   finvizMoversToPremarket,
+  premarketSourceIsValid,
   snapshotToMover,
 } from "./marketwatch.js";
 import {
@@ -28,7 +36,6 @@ import {
 } from "./scoring.js";
 import {
   fetchYahooFutures,
-  fetchYahooMovers,
   fetchYahooNewsHeadline,
 } from "./yahoo.js";
 import { fetchQuotes } from "./quotes.js";
@@ -76,6 +83,9 @@ function semiResultToStrength(
     bias: semiResult.bias,
     confidence: semiResult.confidence,
     symbolDetails: semiResult.symbols,
+    sessionLabel: semiResult.sessionLabel ?? quoteSession(detectMarketSession()),
+    asOf: semiResult.asOf ?? null,
+    usingPriorSession: semiResult.sessionLabel === "prior-session close",
   };
 }
 
@@ -211,8 +221,44 @@ export async function getFutures(): Promise<FuturesResponse> {
   });
 }
 
+function premarketFromSections(
+  sections: {
+    leaders: PremarketMoversResponse["leaders"];
+    laggards: PremarketMoversResponse["laggards"];
+    mostActive: PremarketMoversResponse["mostActive"];
+  },
+  limit: number,
+  source: string,
+  warnings: string[],
+): PremarketMoversResponse | null {
+  if (!premarketSourceIsValid(sections)) {
+    return null;
+  }
+  const filtered = applyPremarketFilters(sections, limit);
+  if (filtered.dropped > 0) {
+    warnings.push(
+      `Dropped ${filtered.dropped} premarket rows that failed price, volume, or extreme-move checks.`,
+    );
+  }
+  if (
+    filtered.leaders.length === 0 ||
+    filtered.laggards.length === 0 ||
+    filtered.mostActive.length === 0
+  ) {
+    return null;
+  }
+  return {
+    timestamp: new Date().toISOString(),
+    source,
+    warnings,
+    leaders: filtered.leaders,
+    laggards: filtered.laggards,
+    mostActive: filtered.mostActive,
+  };
+}
+
 export async function getPremarketMovers(limit = 20): Promise<PremarketMoversResponse> {
-  return getCached(`tool:premarket:${limit}`, CACHE_TTL.MARKET_DATA_MS, async () => {
+  return getCached(`tool:premarket:v2:${limit}`, CACHE_TTL.MARKET_DATA_MS, async () => {
     const warnings: string[] = [];
     const marketWatch = await fetchMarketWatchPremarket(limit);
 
@@ -220,58 +266,42 @@ export async function getPremarketMovers(limit = 20): Promise<PremarketMoversRes
       warnings.push(marketWatch.warning);
     }
 
-    if (
-      marketWatch.leaders.length > 0 ||
-      marketWatch.laggards.length > 0 ||
-      marketWatch.mostActive.length > 0
-    ) {
-      return {
-        timestamp: new Date().toISOString(),
-        source: "MarketWatch",
-        warnings,
-        leaders: marketWatch.leaders,
-        laggards: marketWatch.laggards,
-        mostActive: marketWatch.mostActive,
-      };
+    const fromMarketWatch = premarketFromSections(marketWatch, limit, "MarketWatch", warnings);
+    if (fromMarketWatch) {
+      return fromMarketWatch;
     }
 
-    const yahoo = await fetchYahooMovers(limit);
-    warnings.push(...yahoo.warnings);
-
-    if (
-      yahoo.leaders.length > 0 ||
-      yahoo.laggards.length > 0 ||
-      yahoo.mostActive.length > 0
-    ) {
-      return {
-        timestamp: new Date().toISOString(),
-        source: "Yahoo Finance",
-        warnings,
-        leaders: yahoo.leaders.slice(0, limit),
-        laggards: yahoo.laggards.slice(0, limit),
-        mostActive: yahoo.mostActive.slice(0, limit),
-      };
-    }
+    warnings.push(
+      "MarketWatch premarket data failed validation (identical lists, missing prices, or fewer than 5 rows per section).",
+    );
 
     const finviz = await safeFetchFinvizHomepage();
     if (finviz.warning) {
       warnings.push(finviz.warning);
     }
 
-    const gainers = (finviz.data?.topGainers ?? []).map(snapshotToMover);
-    const losers = (finviz.data?.topLosers ?? []).map(snapshotToMover);
-    const active = (finviz.data?.unusualVolume ?? []).map(snapshotToMover);
-
-    const fallback = finvizMoversToPremarket(gainers, losers, active, limit);
-    warnings.push(
-      "Using Finviz top movers/unusual volume as final fallback",
+    const fallback = finvizMoversToPremarket(
+      (finviz.data?.topGainers ?? []).map(snapshotToMover),
+      (finviz.data?.topLosers ?? []).map(snapshotToMover),
+      (finviz.data?.unusualVolume ?? []).map(snapshotToMover),
+      limit,
     );
+    const fromFinviz = premarketFromSections(fallback, limit, "Finviz (fallback)", warnings);
+    if (fromFinviz) {
+      warnings.push("Using Finviz top movers/unusual volume as fallback.");
+      return fromFinviz;
+    }
 
+    warnings.push(
+      "Premarket movers unavailable from MarketWatch and Finviz. Returning empty lists instead of unreliable data.",
+    );
     return {
       timestamp: new Date().toISOString(),
-      source: "Finviz (fallback)",
+      source: "unavailable",
       warnings,
-      ...fallback,
+      leaders: [],
+      laggards: [],
+      mostActive: [],
     };
   });
 }
@@ -453,13 +483,20 @@ export async function getWatchlistSignals(
       );
     }
 
+    const usingPriorSession = signals.some((signal) => signal.usingPriorSession);
+    const phase = quoteSession(detectMarketSession());
+    if (usingPriorSession && (phase === "premarket" || phase === "regular")) {
+      warnings.push(PRIOR_SESSION_CONFIDENCE_WARNING);
+    }
+
     return {
       timestamp: new Date().toISOString(),
       dataFreshness: computeAggregateDataFreshness(
         signals.map((signal) => signal.dataFreshness),
       ),
-      confidence: computeWatchlistConfidence(
-        signals.map((signal) => signal.confidence),
+      confidence: capConfidenceForStaleSession(
+        computeWatchlistConfidence(signals.map((signal) => signal.confidence)),
+        usingPriorSession,
       ),
       quoteDiagnostics,
       warnings,
@@ -639,8 +676,23 @@ export async function getDailyBriefing(input: {
       risks.push(`Portfolio context noted: ${input.portfolioContext}`);
     }
 
+    const briefingUsesPriorSession =
+      semiStrength.usingPriorSession ||
+      watchlistSignals.signals.some((signal) => signal.usingPriorSession);
+    const briefingPhase = quoteSession(detectMarketSession());
+    if (
+      briefingUsesPriorSession &&
+      (briefingPhase === "premarket" || briefingPhase === "regular")
+    ) {
+      warnings.push(PRIOR_SESSION_CONFIDENCE_WARNING);
+    }
+    const briefingConfidence = capConfidenceForStaleSession(
+      marketBiasResult.confidence,
+      briefingUsesPriorSession,
+    );
+
     const summaryParts = [
-      `${biasLabelWithConfidence(marketBiasResult.bias, marketBiasResult.confidence)} market bias (${marketBiasResult.confidence}% confidence).`,
+      `${biasLabelWithConfidence(marketBiasResult.bias, briefingConfidence)} market bias (${briefingConfidence}% confidence).`,
       `Nasdaq 100 futures ${futuresResult.futures.nasdaq100.changePercent ?? "n/a"}%.`,
       semiResult.summary,
     ];
@@ -656,7 +708,7 @@ export async function getDailyBriefing(input: {
       timestamp: new Date().toISOString(),
       dataFreshness,
       marketBias: marketBiasResult.bias,
-      confidence: marketBiasResult.confidence,
+      confidence: briefingConfidence,
       summary: summaryParts.join(" "),
       sources: {
         futuresSource: futuresResult.source,

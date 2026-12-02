@@ -29,6 +29,12 @@ import type {
 import { TRADING_DISCLAIMER } from "../types/trading.js";
 import { detectMarketSession } from "../utils/marketSession.js";
 import {
+  capConfidenceForStaleSession,
+  prefixPriorSession,
+  PRIOR_SESSION_CONFIDENCE_WARNING,
+  resolveSessionQuote,
+} from "../utils/sessionQuote.js";
+import {
   type BiasResult,
   type SemiconductorStrength,
   isLeveragedEtf,
@@ -694,9 +700,15 @@ export function buildTradeSetup(input: {
   const symbol = symbolAnalysis.symbol.toUpperCase();
   const quote = symbolAnalysis.quote;
   const signal = symbolAnalysis.signal;
-  const price = quote?.price ?? signal.price ?? null;
-  const changePercent = signal.changePercent ?? null;
+  const sessionView = resolveSessionQuote(quote);
+  const price = sessionView.price ?? signal.price ?? null;
+  const changePercent = sessionView.changePercent ?? signal.changePercent ?? null;
   const previousClose = quote?.previousClose ?? signal.previousClose ?? null;
+  const usingPriorSession =
+    sessionView.usingPriorSession ||
+    signal.usingPriorSession === true ||
+    (symbolUsesSemiconductorContext(symbol) &&
+      market.semiconductorStrength.usingPriorSession);
   const marketSession = quote?.marketSession ?? detectMarketSession();
   const dataFreshness = signal.dataFreshness ?? "stale";
   const quoteWarnings: string[] = [];
@@ -789,18 +801,27 @@ export function buildTradeSetup(input: {
     semiconductorStrength: market.semiconductorStrength,
   });
 
-  const confidence = clamp(
-    Math.round(
-      (probabilityScore * 0.45 +
-        (signal.confidence ?? 70) * 0.35 +
-        relativeStrengthScore * 0.2) *
-        (dataFreshness === "stale" ? 0.85 : 1),
+  const confidence = capConfidenceForStaleSession(
+    clamp(
+      Math.round(
+        (probabilityScore * 0.45 +
+          (signal.confidence ?? 70) * 0.35 +
+          relativeStrengthScore * 0.2) *
+          (dataFreshness === "stale" ? 0.85 : 1),
+      ),
+      0,
+      100,
     ),
-    0,
-    100,
+    usingPriorSession,
   );
+  if (usingPriorSession) {
+    quoteWarnings.push(PRIOR_SESSION_CONFIDENCE_WARNING);
+  }
 
-  let summary = `${symbol}: ${setupType} setup, aggressive buy score ${aggressiveBuyScore}/10, probability ${probabilityScore}%. Suggested: ${suggestedAction}.`;
+  let summary = prefixPriorSession(
+    `${symbol}: ${setupType} setup, aggressive buy score ${aggressiveBuyScore}/10, probability ${probabilityScore}%. Suggested: ${suggestedAction}.`,
+    usingPriorSession,
+  );
 
   if (isLeveragedEtf(symbol)) {
     const leverageLabel =
@@ -833,6 +854,8 @@ export function buildTradeSetup(input: {
     currentPrice: price,
     previousClose,
     changePercent,
+    sessionChangePercent: sessionView.sessionChangePercent,
+    premarketChangePercent: sessionView.premarketChangePercent,
     marketSession,
     dataFreshness,
     quoteWarnings,

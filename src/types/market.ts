@@ -167,6 +167,8 @@ export interface PositionReviewResponse {
 export interface SemiconductorSymbolDetail {
   symbol: string;
   changePercent: number | null;
+  sessionChangePercent?: number | null;
+  premarketChangePercent?: number | null;
   dataSource: string;
 }
 
@@ -180,6 +182,8 @@ export interface SemiconductorStrengthResponse {
   leaders: string[];
   laggards: string[];
   summary: string;
+  sessionLabel?: string;
+  asOf?: string | null;
   symbols: SemiconductorSymbolDetail[];
 }
 
@@ -259,6 +263,9 @@ export interface WatchlistSignal {
   riskFlags: string[];
   price?: number | null;
   changePercent?: number | null;
+  sessionChangePercent?: number | null;
+  premarketChangePercent?: number | null;
+  usingPriorSession?: boolean;
   previousClose?: number | null;
   volume?: number | null;
   quoteSource?: string | null;
@@ -323,6 +330,7 @@ export interface YahooQuote {
   previousClose?: number | null;
   preMarketPrice: number | null;
   preMarketChangePercent: number | null;
+  sessionChangePercent?: number | null;
   volume: number | null;
   shortName: string | null;
   source?: string;
