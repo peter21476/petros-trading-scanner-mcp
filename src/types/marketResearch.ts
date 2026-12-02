@@ -91,8 +91,16 @@ export interface SectorRotationItem {
   name: string;
   etf: string;
   changePercent: number | null;
+  /** Time-adjusted volume vs the pace expected by this minute. Null in the first 20 minutes. */
   volumeRatio: number | null;
+  /** Same value as volumeRatio. Named so the adjustment is explicit. */
+  volumeRatioTimeAdjusted: number | null;
+  /** Today's volume divided by the 20-day full-session average, with no time adjustment. */
+  volumeVsFullDayAvg: number | null;
+  volumeRatioNote: string | null;
   bias: "bullish" | "neutral" | "bearish";
+  usingPriorSession: boolean;
+  error?: string;
 }
 
 export interface SectorRotationResponse {
@@ -104,6 +112,13 @@ export interface SectorRotationResponse {
   cachedAt?: string | null;
   sectors: SectorRotationItem[];
   rotationTheme: string;
+  sessionLabel: string;
+  asOf: string | null;
+  usingPriorSession: boolean;
+  defensiveAvg: number | null;
+  growthAvg: number | null;
+  cyclicalAvg: number | null;
+  spread: number | null;
 }
 
 export interface TickerNewsArticle {

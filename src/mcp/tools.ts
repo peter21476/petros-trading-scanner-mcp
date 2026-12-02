@@ -409,7 +409,7 @@ export function registerTools(server: McpServer): void {
     "get_sector_rotation",
     {
       description:
-        "Return today's performance for all 11 S&P 500 sector ETFs (XLK, XLF, XLV, XLE, XLI, XLY, XLP, XLU, XLRE, XLB, XLC) sorted by change % with rotation theme. Read-only.",
+        "Return today's performance for all 11 S&P 500 sector ETFs (XLK, XLF, XLV, XLE, XLI, XLY, XLP, XLU, XLRE, XLB, XLC) sorted by change %. rotationTheme is Defensive, Risk-on, or Mixed from the defensive-minus-growth/cyclical spread, with time-adjusted volume. Read-only.",
       inputSchema: {},
     },
     async () => {

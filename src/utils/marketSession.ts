@@ -89,6 +89,12 @@ export function getEasternDateKey(date: Date): string {
   return easternParts(date).dateKey;
 }
 
+/** Minutes since midnight in America/New_York, plus the calendar date. */
+export function getEasternClock(date: Date): { dateKey: string; minutes: number } {
+  const et = easternParts(date);
+  return { dateKey: et.dateKey, minutes: et.hour * 60 + et.minute };
+}
+
 export function isNyseHoliday(date: Date): boolean {
   return NYSE_HOLIDAYS.has(getEasternDateKey(date));
 }
