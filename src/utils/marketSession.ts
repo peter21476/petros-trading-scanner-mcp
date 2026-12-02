@@ -139,6 +139,46 @@ export function isSameEasternDay(a: Date, b: Date): boolean {
   return getEasternDateKey(a) === getEasternDateKey(b);
 }
 
+const EASTERN_MONTHS: Record<string, number> = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+/** Parse strings like "Dec 2, 2026 8:14 AM ET" as an Eastern wall time. */
+export function parseEasternTimestamp(value: string): Date | null {
+  const match = value.match(
+    /([A-Za-z]+)\s+(\d{1,2}),\s+(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)/i,
+  );
+  if (!match) {
+    return null;
+  }
+  const month = EASTERN_MONTHS[match[1]!.slice(0, 3).toLowerCase()];
+  if (!month) {
+    return null;
+  }
+  let hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const ampm = match[6]!.toUpperCase();
+  if (ampm === "PM" && hour < 12) {
+    hour += 12;
+  }
+  if (ampm === "AM" && hour === 12) {
+    hour = 0;
+  }
+  const dateKey = `${match[3]}-${String(month).padStart(2, "0")}-${String(match[2]).padStart(2, "0")}`;
+  return easternWallTimeToUtc(dateKey, hour, minute);
+}
+
 /** Convert a wall-clock time in America/New_York on dateKey to UTC. */
 export function easternWallTimeToUtc(
   dateKey: string,

@@ -1,6 +1,6 @@
 import { logger } from "./logger.js";
 import type { YahooQuote } from "../types/market.js";
-import { assessQuoteFreshness } from "./dataFreshness.js";
+import { alignFreshnessWithUsedPrice, assessQuoteFreshness } from "./dataFreshness.js";
 import { stampQuoteSourceQuality } from "./quoteConfidence.js";
 
 const QUOTE_TOLERANCE_PERCENT = 0.75;
@@ -122,18 +122,20 @@ export function finalizeQuote(
     quoteSource: base.source,
   });
 
-  return stampQuoteSourceQuality({
-    ...base,
-    price: reconciled.price,
-    change: reconciled.change,
-    changePercent: reconciled.changePercent,
-    previousClose: reconciled.previousClose,
-    quoteValidated: reconciled.quoteValidated,
-    asOf: freshness.asOf,
-    dataFreshness: freshness.dataFreshness,
-    marketSession: freshness.marketSession,
-    freshnessAgeMinutes: freshness.freshnessAgeMinutes,
-    freshnessReason: freshness.freshnessReason,
-    providerTimestamps: freshness.providerTimestamps,
-  });
+  return alignFreshnessWithUsedPrice(
+    stampQuoteSourceQuality({
+      ...base,
+      price: reconciled.price,
+      change: reconciled.change,
+      changePercent: reconciled.changePercent,
+      previousClose: reconciled.previousClose,
+      quoteValidated: reconciled.quoteValidated,
+      asOf: freshness.asOf,
+      dataFreshness: freshness.dataFreshness,
+      marketSession: freshness.marketSession,
+      freshnessAgeMinutes: freshness.freshnessAgeMinutes,
+      freshnessReason: freshness.freshnessReason,
+      providerTimestamps: freshness.providerTimestamps,
+    }),
+  );
 }

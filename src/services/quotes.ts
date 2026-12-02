@@ -13,7 +13,12 @@ import {
 import { fetchYahooSparkQuote, fetchYahooSparkQuotes } from "./yahooSpark.js";
 import type { FinvizHomepageData, ProviderTimestamps, SnapshotStock, SourceQuality, YahooQuote } from "../types/market.js";
 import { parseNumber, parsePercent, parseVolume, signedChange } from "../utils/parseNumber.js";
-import { detectMarketSession, getEasternDateKey, easternWallTimeToUtc } from "../utils/marketSession.js";
+import {
+  detectMarketSession,
+  easternWallTimeToUtc,
+  getEasternDateKey,
+  parseEasternTimestamp,
+} from "../utils/marketSession.js";
 import { finalizeQuote } from "../utils/quoteValidation.js";
 import {
   countBySourceQuality,
@@ -53,6 +58,11 @@ function parseNasdaqTimestamp(value?: string): string | null {
     return null;
   }
 
+  const eastern = parseEasternTimestamp(value);
+  if (eastern) {
+    return eastern.toISOString();
+  }
+
   const hasTime = /\d{1,2}:\d{2}/.test(value);
   if (!hasTime) {
     const parsed = Date.parse(value);
@@ -64,7 +74,7 @@ function parseNasdaqTimestamp(value?: string): string | null {
 
   const parsed = Date.parse(value);
   if (Number.isNaN(parsed)) {
-    return value;
+    return null;
   }
   return new Date(parsed).toISOString();
 }
@@ -525,16 +535,18 @@ export async function fetchQuotes(
     rateLimitedSources: Array<{ source: string; until: string }>;
     bySourceQuality: Partial<Record<SourceQuality, number>>;
   };
+  stages: Array<{ stage: string; durationMs: number }>;
 }> {
   const unique = [...new Set(symbols.map((symbol) => symbol.toUpperCase()))].sort();
   const bounded =
     options?.deadlineAt != null ||
     options?.skipCorroboration === true ||
     options?.concurrency != null;
-  const cacheKey = `quotes:resolved:${unique.join(",")}:v3`;
+  const cacheKey = `quotes:resolved:${unique.join(",")}:v4`;
 
   const compute = async () => {
     const warnings: string[] = [];
+    const stages: Array<{ stage: string; durationMs: number }> = [];
     const resolved = new Map<string, YahooQuote>();
     const providersAttempted = new Set<string>();
 
@@ -574,9 +586,10 @@ export async function fetchQuotes(
       } else {
         finnhubBatch = await fetchFinnhubQuotes(unique);
       }
+      stages.push({ stage: "finnhub_batch", durationMs: Date.now() - finnhubStarted });
       logger.info("[quotes] stage", {
         stage: "finnhub_batch",
-        durationMs: Date.now() - finnhubStarted,
+        durationMs: stages.at(-1)!.durationMs,
         requested: unique.length,
         resolved: finnhubBatch.size,
         concurrency: options?.concurrency ?? null,
@@ -773,9 +786,12 @@ export async function fetchQuotes(
       });
     }
 
+    const overlayStarted = Date.now();
     await fillPremarketQuotes(resolved, unique, options, warnings);
+    stages.push({ stage: "premarket_overlay", durationMs: Date.now() - overlayStarted });
 
     if (options?.skipCorroboration || quoteBudgetExhausted(options)) {
+      stages.push({ stage: "nasdaq_corroboration", durationMs: 0 });
       logger.info("[quotes] stage", {
         stage: "nasdaq_corroboration",
         durationMs: 0,
@@ -837,6 +853,7 @@ export async function fetchQuotes(
         rateLimitedSources,
         bySourceQuality: countBySourceQuality(resolved.values()),
       },
+      stages,
     };
   };
 

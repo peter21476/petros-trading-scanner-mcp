@@ -50,13 +50,22 @@ import { getTechnicalIndicators } from "../services/technicalIndicators.js";
 import { getSectorRotation } from "../services/sectorRotation.js";
 import { getTickerNews } from "../services/tickerNews.js";
 import { getOptionsFlow } from "../services/optionsFlow.js";
+import { readServerVersion } from "../utils/serverVersion.js";
+
+function withServerVersion(data: unknown): unknown {
+  const serverVersion = readServerVersion();
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    return { ...(data as Record<string, unknown>), serverVersion };
+  }
+  return { serverVersion, data };
+}
 
 function jsonResult(data: unknown) {
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify(data, null, 2),
+        text: JSON.stringify(withServerVersion(data), null, 2),
       },
     ],
   };
@@ -64,7 +73,12 @@ function jsonResult(data: unknown) {
 
 function errorResult(message: string) {
   return {
-    content: [{ type: "text" as const, text: message }],
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(withServerVersion({ error: message }), null, 2),
+      },
+    ],
     isError: true as const,
   };
 }

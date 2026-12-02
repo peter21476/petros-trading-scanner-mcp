@@ -45,6 +45,7 @@ import {
   SEMICONDUCTOR_SYMBOLS,
   type DailyBriefingResponse,
   type EarningsCalendarResponse,
+  type EarningsEntry,
   type FinvizSnapshotResponse,
   type FuturesResponse,
   type MarketBreadthResponse,
@@ -371,6 +372,20 @@ export async function getFinvizSnapshot(): Promise<FinvizSnapshotResponse> {
   });
 }
 
+export function formatEarningsRisk(entry: EarningsEntry): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(entry.date);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const month = match ? months[Number(match[2]) - 1] : entry.date;
+  const day = match ? String(Number(match[3])) : "";
+  const when =
+    entry.time === "after_close"
+      ? "after close"
+      : entry.time === "before_open"
+        ? "before open"
+        : "time unconfirmed";
+  return `Earnings ${month}${day ? ` ${day}` : ""} ${when}`;
+}
+
 export async function getEarningsCalendar(days = 7): Promise<EarningsCalendarResponse> {
   return getCached(`tool:earnings:${days}`, CACHE_TTL.MARKET_DATA_MS, async () => {
     const { earnings, warnings } = await fetchFinvizEarnings(days);
@@ -564,6 +579,14 @@ export async function getPositionReview(input: {
       majorNews: finviz.data?.majorNews ?? [],
     };
 
+    let earningsRisk: string | null = null;
+    const calendar = await getEarningsCalendar(14);
+    warnings.push(...(calendar.warnings ?? []));
+    const upcoming = calendar.earnings.find((item) => item.symbol.toUpperCase() === symbol);
+    if (upcoming) {
+      earningsRisk = formatEarningsRisk(upcoming);
+    }
+
     const quote = quoteResult.quotes.get(symbol) ?? null;
     const headline = await fetchYahooNewsHeadline(symbol);
     const finvizLists = finvizListsForSymbol(symbol, snapshot);
@@ -593,6 +616,7 @@ export async function getPositionReview(input: {
         futuresSource: futuresResult.source,
       },
       warnings: warnings.length > 0 ? [...new Set(warnings)] : undefined,
+      earningsRisk,
     });
   });
 }

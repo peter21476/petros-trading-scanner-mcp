@@ -114,7 +114,7 @@ export interface PortfolioNote {
   thesisStatus: "intact" | "mixed" | "weakened";
 }
 
-export type PositionAction = "hold" | "add" | "trim" | "exit";
+export type PositionAction = "hold" | "watch" | "add" | "trim" | "exit";
 
 export interface PositionReviewAccount {
   costBasis?: number;
@@ -220,6 +220,7 @@ export type DataFreshness =
   | "delayed"
   | "stale"
   | "closed_session"
+  | "premarket_live"
   | "cached";
 
 export interface ProviderTimestampDebug {

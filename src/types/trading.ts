@@ -104,6 +104,7 @@ export interface BestTradeCandidate {
   risks: string[];
   whyThisTrade: string;
   invalidationConditions: string[];
+  usingPriorSession?: boolean;
 }
 
 export interface PortfolioRotationPlan {
@@ -140,6 +141,7 @@ export interface BestTradesTodayResponse {
   cached?: boolean;
   cachedAt?: string | null;
   elapsedMs?: number;
+  stages?: Array<{ stage: string; durationMs: number }>;
   error?: string;
   failingStage?: string;
 }

@@ -1,4 +1,4 @@
-import type { DataFreshness, ProviderTimestamps } from "../types/market.js";
+import type { DataFreshness, ProviderTimestamps, YahooQuote } from "../types/market.js";
 import {
   detectMarketSession,
   getEasternDateKey,
@@ -272,6 +272,51 @@ export function assessQuoteFreshness(input: {
   };
 }
 
+function timestampAgeMinutes(iso: string | null | undefined, now: Date): number | null {
+  if (!iso || Number.isNaN(Date.parse(iso))) {
+    return null;
+  }
+  return Math.max(0, Math.round((now.getTime() - Date.parse(iso)) / 60_000));
+}
+
+/**
+ * Freshness describes the price the caller will use. A live premarket print
+ * must not be labeled as the prior regular-session close.
+ */
+export function alignFreshnessWithUsedPrice(quote: YahooQuote, now = new Date()): YahooQuote {
+  const session = detectMarketSession(now);
+  const hasPremarket = quote.preMarketPrice != null && quote.preMarketPrice > 0;
+  const nasdaqRaw = quote.providerTimestamps?.nasdaq?.rawValue ?? null;
+  const nasdaqIso = quote.providerTimestamps?.nasdaq?.iso ?? null;
+  const parsedNasdaq = nasdaqIso != null && !Number.isNaN(Date.parse(nasdaqIso))
+    ? nasdaqIso
+    : null;
+
+  if (session === "premarket" && hasPremarket) {
+    const stamp = nasdaqRaw ?? parsedNasdaq ?? quote.asOf ?? "unknown time";
+    return {
+      ...quote,
+      dataFreshness: "premarket_live",
+      freshnessAgeMinutes: timestampAgeMinutes(parsedNasdaq ?? quote.asOf, now),
+      freshnessReason: `Premarket trade at ${stamp}`,
+      asOf: parsedNasdaq ?? quote.asOf,
+      marketSession: "premarket",
+    };
+  }
+
+  if (session === "premarket" && !hasPremarket) {
+    return {
+      ...quote,
+      dataFreshness: "closed_session",
+      freshnessReason:
+        "Premarket active; quote reflects prior regular-session close",
+      marketSession: "premarket",
+    };
+  }
+
+  return quote;
+}
+
 /** @deprecated Use assessQuoteFreshness — kept for feed-level timestamps */
 export function computeDataFreshness(input: {
   asOf?: string | null;
@@ -297,11 +342,18 @@ export function computeAggregateDataFreshness(
   if (values.some((value) => value === "delayed")) {
     return "delayed";
   }
+  if (values.every((value) => value === "premarket_live")) {
+    return "premarket_live";
+  }
   if (values.every((value) => value === "closed_session")) {
     return "closed_session";
   }
-  if (values.every((value) => value === "fresh" || value === "closed_session")) {
-    return "fresh";
+  if (
+    values.every(
+      (value) => value === "fresh" || value === "closed_session" || value === "premarket_live",
+    )
+  ) {
+    return values.some((value) => value === "premarket_live") ? "premarket_live" : "fresh";
   }
 
   return "delayed";

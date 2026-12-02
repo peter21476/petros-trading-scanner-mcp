@@ -14,6 +14,7 @@ import {
   type YahooQuote,
 } from "../types/market.js";
 import { confidenceFromQuote } from "../utils/quoteConfidence.js";
+import { alignFreshnessWithUsedPrice } from "../utils/dataFreshness.js";
 import { detectMarketSession } from "../utils/marketSession.js";
 import {
   capConfidenceForStaleSession,
@@ -387,7 +388,8 @@ export function scoreWatchlistSymbol(input: {
   const reasons: string[] = [];
   const riskFlags: string[] = [];
 
-  const sessionView = resolveSessionQuote(quote);
+  const alignedQuote = quote ? alignFreshnessWithUsedPrice(quote) : quote;
+  const sessionView = resolveSessionQuote(alignedQuote);
   const changePercent = sessionView.changePercent;
 
   if (changePercent != null) {
@@ -469,14 +471,14 @@ export function scoreWatchlistSymbol(input: {
     reasons.push("Overall market bias is bearish");
   }
 
-  if (quote?.quoteValidated === false) {
+  if (alignedQuote?.quoteValidated === false) {
     riskFlags.push("Quote fields were reconciled — verify price against broker");
   }
-  if (quote?.dataFreshness === "stale") {
+  if (alignedQuote?.dataFreshness === "stale") {
     riskFlags.push(
-      quote?.freshnessReason ??
-        (quote?.asOf
-          ? `Quote data is stale (as of ${quote.asOf})`
+      alignedQuote?.freshnessReason ??
+        (alignedQuote?.asOf
+          ? `Quote data is stale (as of ${alignedQuote.asOf})`
           : "Quote data is stale or missing timestamp"),
     );
   }
@@ -490,8 +492,8 @@ export function scoreWatchlistSymbol(input: {
     bias = "bearish";
   }
 
-  const dataFreshness = quote?.dataFreshness ?? "stale";
-  const quoteValidated = quote?.quoteValidated ?? false;
+  const dataFreshness = alignedQuote?.dataFreshness ?? "stale";
+  const quoteValidated = alignedQuote?.quoteValidated ?? false;
   const confidence = capConfidenceForStaleSession(
     confidenceFromQuote(quote),
     sessionView.usingPriorSession,
@@ -506,24 +508,24 @@ export function scoreWatchlistSymbol(input: {
     bias,
     reasons,
     riskFlags,
-    price: sessionView.price ?? quote?.price ?? null,
+    price: sessionView.price ?? alignedQuote?.price ?? null,
     changePercent,
     sessionChangePercent: sessionView.sessionChangePercent,
     premarketChangePercent: sessionView.premarketChangePercent,
     usingPriorSession: sessionView.usingPriorSession,
-    previousClose: quote?.previousClose ?? null,
-    volume: quote?.volume ?? null,
-    quoteSource: quote?.source ?? null,
-    asOf: sessionView.priceAsOf ?? quote?.asOf ?? null,
-    isDelayed: quote?.isDelayed ?? false,
+    previousClose: alignedQuote?.previousClose ?? null,
+    volume: alignedQuote?.volume ?? null,
+    quoteSource: alignedQuote?.source ?? null,
+    asOf: sessionView.priceAsOf ?? alignedQuote?.asOf ?? null,
+    isDelayed: alignedQuote?.isDelayed ?? false,
     quoteValidated,
     dataFreshness,
     confidence,
-    sourceQuality: quote?.sourceQuality ?? "unavailable",
-    providerTimestamps: quote?.providerTimestamps,
-    marketSession: quote?.marketSession,
-    freshnessAgeMinutes: quote?.freshnessAgeMinutes,
-    freshnessReason: quote?.freshnessReason,
+    sourceQuality: alignedQuote?.sourceQuality ?? "unavailable",
+    providerTimestamps: alignedQuote?.providerTimestamps,
+    marketSession: alignedQuote?.marketSession,
+    freshnessAgeMinutes: alignedQuote?.freshnessAgeMinutes,
+    freshnessReason: alignedQuote?.freshnessReason,
     headline: headline ?? null,
     inFinvizLists: finvizLists,
   };
@@ -794,6 +796,38 @@ function determinePositionAction(input: {
   return "hold";
 }
 
+const REGULAR_SESSION_CONFIRMATION_PERCENT = 1.5;
+
+function hasRegularSessionConfirmation(signal: WatchlistSignal): boolean {
+  if (quoteSession(detectMarketSession()) !== "regular") {
+    return false;
+  }
+  const change = signal.sessionChangePercent ?? signal.changePercent;
+  return change != null && Math.abs(change) > REGULAR_SESSION_CONFIRMATION_PERCENT;
+}
+
+function limitActionForSession(action: PositionAction, signal: WatchlistSignal): PositionAction {
+  const phase = quoteSession(detectMarketSession());
+  if (phase === "premarket") {
+    if (action === "exit" || action === "trim") {
+      return "watch";
+    }
+    if (action === "add") {
+      return "hold";
+    }
+    return action;
+  }
+  if (phase === "regular" && !hasRegularSessionConfirmation(signal)) {
+    if (action === "exit") {
+      return "watch";
+    }
+    if (action === "add") {
+      return "hold";
+    }
+  }
+  return action;
+}
+
 function buildPositionThesis(input: {
   context: SymbolReviewContext;
   signal: WatchlistSignal;
@@ -1055,18 +1089,22 @@ export function reviewPosition(input: {
   nasdaqFuturesChange?: number | null;
   sources?: PositionReviewResponse["sources"];
   warnings?: string[];
+  earningsRisk?: string | null;
 }): PositionReviewResponse {
   const symbol = input.symbol.toUpperCase();
   const pnlPercent = computePnlPercent(input.costBasis, input.currentValue);
   const context = analyzeSymbolReviewContext(symbol, input.signal);
 
-  const action = determinePositionAction({
-    context,
-    signal: input.signal,
-    semiconductorStrength: input.semiconductorStrength,
-    marketBias: input.marketBias,
-    pnlPercent,
-  });
+  const action = limitActionForSession(
+    determinePositionAction({
+      context,
+      signal: input.signal,
+      semiconductorStrength: input.semiconductorStrength,
+      marketBias: input.marketBias,
+      pnlPercent,
+    }),
+    input.signal,
+  );
 
   const thesis = buildPositionThesis({
     context,
@@ -1095,6 +1133,9 @@ export function reviewPosition(input: {
     nasdaqFuturesChange: input.nasdaqFuturesChange,
     pnlPercent,
   });
+  if (input.earningsRisk) {
+    risks.unshift(input.earningsRisk);
+  }
 
   const staleInputs =
     input.signal.usingPriorSession === true ||
@@ -1111,8 +1152,19 @@ export function reviewPosition(input: {
   );
   const warnings = [...(input.warnings ?? [])];
   const phase = quoteSession(detectMarketSession());
+  const capReasons: string[] = [];
   if (staleInputs && (phase === "premarket" || phase === "regular")) {
-    warnings.push(PRIOR_SESSION_CONFIDENCE_WARNING);
+    capReasons.push(PRIOR_SESSION_CONFIDENCE_WARNING);
+  }
+  if (input.marketBias.confidence < 50) {
+    capReasons.push(
+      `Confidence capped at 50 because market bias confidence is ${input.marketBias.confidence}.`,
+    );
+  }
+  const cappedConfidence = capReasons.length > 0 ? Math.min(confidence, 50) : confidence;
+  warnings.push(...capReasons);
+  if (phase === "premarket") {
+    warnings.push("Premarket-only review: exit and add are not available until the regular session confirms.");
   }
 
   return {
@@ -1122,8 +1174,8 @@ export function reviewPosition(input: {
     currentValue: input.currentValue,
     pnlPercent,
     action,
-    confidence,
-    thesis: prefixPriorSession(thesis, staleInputs),
+    confidence: cappedConfidence,
+    thesis: `${phase === "premarket" ? "Premarket-only review. " : ""}${prefixPriorSession(thesis, staleInputs)}`,
     strengths,
     risks,
     signalScore: input.signal.score,
@@ -1136,7 +1188,10 @@ export function reviewPosition(input: {
     marketBias: {
       bias: input.marketBias.bias,
       confidence: input.marketBias.confidence,
-      reasons: input.marketBias.reasons,
+      reasons:
+        input.marketBias.reasons.length > 0
+          ? input.marketBias.reasons
+          : ["no market-bias reasons available"],
     },
     sectorStrength: buildSectorStrengthSection(context, input.semiconductorStrength),
     watchlistSignal: input.signal,

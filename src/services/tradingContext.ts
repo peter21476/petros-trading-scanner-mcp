@@ -36,14 +36,17 @@ export async function loadTradingContext(
   market: MarketAnalysisBundle;
   symbolAnalyses: Map<string, SymbolAnalysisInput>;
   warnings: string[];
+  stages: Array<{ stage: string; durationMs: number }>;
 }> {
   const warnings: string[] = [];
+  const stages: Array<{ stage: string; durationMs: number }> = [];
   const contextStarted = Date.now();
   let stageStarted = Date.now();
   const finviz = await safeFetchFinvizHomepage();
+  stages.push({ stage: "context_finviz", durationMs: Date.now() - stageStarted });
   logger.info("[best_trades] stage", {
     stage: "context_finviz",
-    durationMs: Date.now() - stageStarted,
+    durationMs: stages.at(-1)!.durationMs,
     ok: Boolean(finviz.data),
   });
   if (finviz.warning) {
@@ -52,9 +55,10 @@ export async function loadTradingContext(
 
   stageStarted = Date.now();
   const futuresResult = await getFutures();
+  stages.push({ stage: "context_futures", durationMs: Date.now() - stageStarted });
   logger.info("[best_trades] stage", {
     stage: "context_futures",
-    durationMs: Date.now() - stageStarted,
+    durationMs: stages.at(-1)!.durationMs,
     source: futuresResult.source,
   });
   warnings.push(...(futuresResult.warnings ?? []));
@@ -79,9 +83,11 @@ export async function loadTradingContext(
     perCallTimeoutMs: options?.quotes?.perCallTimeoutMs,
     skipCorroboration: options?.quotes?.skipCorroboration,
   });
+  stages.push({ stage: "context_quotes", durationMs: Date.now() - stageStarted });
+  stages.push(...quoteResult.stages);
   logger.info("[best_trades] stage", {
     stage: "context_quotes",
-    durationMs: Date.now() - stageStarted,
+    durationMs: stages.at(-1 - quoteResult.stages.length)!.durationMs,
     requested: quoteSymbols.length,
     resolved: quoteResult.coverage.resolved,
   });
@@ -141,5 +147,5 @@ export async function loadTradingContext(
     analyses: symbolAnalyses.size,
   });
 
-  return { market, symbolAnalyses, warnings };
+  return { market, symbolAnalyses, warnings, stages };
 }

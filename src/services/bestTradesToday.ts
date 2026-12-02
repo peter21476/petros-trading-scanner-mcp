@@ -33,7 +33,7 @@ import type {
 } from "../types/trading.js";
 import { TRADING_DISCLAIMER } from "../types/trading.js";
 import { detectMarketSession } from "../utils/marketSession.js";
-import { prefixPriorSession } from "../utils/sessionQuote.js";
+import { prefixPriorSession, PRIOR_SESSION_SUMMARY } from "../utils/sessionQuote.js";
 import { logger } from "../utils/logger.js";
 
 const MEGA_CAP_TECH = ["AAPL", "MSFT", "GOOGL", "META", "AMZN", "NVDA"] as const;
@@ -412,7 +412,11 @@ function scoreCandidate(input: {
     penalties += 20;
   }
 
-  const convictionScore = computeConvictionScore(scores, penalties);
+  const symbolIsPriorSession = input.analysis.signal.usingPriorSession === true;
+  let convictionScore = computeConvictionScore(scores, penalties);
+  if (symbolIsPriorSession) {
+    convictionScore = Math.min(convictionScore, 50);
+  }
   const changePercent = input.analysis.signal.changePercent ?? null;
   const rawSetup = classifySetupType({
     symbol: input.analysis.symbol,
@@ -439,12 +443,20 @@ function scoreCandidate(input: {
     riskReward: setup.riskReward,
     scores,
     catalysts: buildCatalystList(input.analysis),
-    risks: buildCandidateRisks({
-      symbol: input.analysis.symbol,
-      setup,
-      marketCondition: input.marketCondition,
-      convictionScore,
-    }),
+    risks: [
+      ...(symbolIsPriorSession
+        ? [
+            PRIOR_SESSION_SUMMARY,
+            "Confidence capped at 50 because this quote is the prior session.",
+          ]
+        : []),
+      ...buildCandidateRisks({
+        symbol: input.analysis.symbol,
+        setup,
+        marketCondition: input.marketCondition,
+        convictionScore,
+      }),
+    ],
     whyThisTrade: buildWhyThisTrade(
       input.analysis.symbol,
       scores,
@@ -452,6 +464,7 @@ function scoreCandidate(input: {
       convictionScore,
     ),
     invalidationConditions: setup.invalidationConditions,
+    usingPriorSession: symbolIsPriorSession,
   };
 }
 
@@ -567,7 +580,7 @@ export async function getBestTradesToday(input: {
 
     stage = "trading_context";
     const contextStarted = Date.now();
-    const { market, symbolAnalyses, warnings } = await loadTradingContext(symbols, {
+    const { market, symbolAnalyses, warnings, stages: contextStages } = await loadTradingContext(symbols, {
       quotes: {
         finvizSnapshot: universe.finviz?.data ?? null,
         deadlineAt,
@@ -576,10 +589,12 @@ export async function getBestTradesToday(input: {
         skipCorroboration: true,
       },
     });
-    stageDurations.push({ stage: "trading_context", durationMs: Date.now() - contextStarted });
+    const tradingContextMs = Date.now() - contextStarted;
+    stageDurations.push({ stage: "trading_context", durationMs: tradingContextMs });
+    stageDurations.push(...contextStages);
     logger.info("[best_trades] stage", {
       stage: "trading_context",
-      durationMs: stageDurations.at(-1)!.durationMs,
+      durationMs: tradingContextMs,
       analyses: symbolAnalyses.size,
     });
     sourceWarnings.push(...warnings, ...market.warnings);
@@ -651,21 +666,18 @@ export async function getBestTradesToday(input: {
 
     const partial = budgetHit || skipped.length > 0;
     const top = results[0];
-    const usingPriorSession =
-      market.semiconductorStrength.usingPriorSession ||
-      [...symbolAnalyses.values()].some((analysis) => analysis.signal.usingPriorSession);
-    if (usingPriorSession && (marketSession === "premarket" || marketSession === "regular")) {
-      sourceWarnings.push(
-        "Inputs are from the prior session while the market is open. Confidence capped at 50.",
-      );
+    const priorRows = results.filter((row) => row.usingPriorSession).length;
+    if (priorRows > 0 && priorRows < results.length) {
+      sourceWarnings.push(`${priorRows} of ${results.length} rows use prior-session quotes`);
     }
     const summary = prefixPriorSession(
       top
         ? `Top candidate: ${top.symbol} (${top.convictionScore}/100, ${top.setupType}). ${actionWindow} action window. ${TRADING_DISCLAIMER}`
         : `No high-conviction candidates found in current market conditions. ${TRADING_DISCLAIMER}`,
-      usingPriorSession,
+      results.length > 0 && priorRows === results.length,
     );
 
+    stageDurations.push({ stage: "response", durationMs: Date.now() - responseStarted });
     const elapsedMs = Date.now() - started;
     const response = withEnvelope(
       {
@@ -682,6 +694,7 @@ export async function getBestTradesToday(input: {
         portfolioRotationPlan,
         summary,
         partial,
+        stages: stageDurations,
       },
       {
         cached: false,

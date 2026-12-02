@@ -705,12 +705,12 @@ export function buildTradeSetup(input: {
   const changePercent = sessionView.changePercent ?? signal.changePercent ?? null;
   const previousClose = quote?.previousClose ?? signal.previousClose ?? null;
   const usingPriorSession =
-    sessionView.usingPriorSession ||
-    signal.usingPriorSession === true ||
-    (symbolUsesSemiconductorContext(symbol) &&
-      market.semiconductorStrength.usingPriorSession);
+    sessionView.usingPriorSession || signal.usingPriorSession === true;
   const marketSession = quote?.marketSession ?? detectMarketSession();
-  const dataFreshness = signal.dataFreshness ?? "stale";
+  let dataFreshness = signal.dataFreshness ?? "stale";
+  if (!usingPriorSession && dataFreshness === "closed_session") {
+    dataFreshness = marketSession === "premarket" ? "premarket_live" : "fresh";
+  }
   const quoteWarnings: string[] = [];
 
   if (dataFreshness === "stale" || dataFreshness === "delayed") {
