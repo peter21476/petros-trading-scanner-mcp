@@ -1,6 +1,6 @@
 import { logger } from "../utils/logger.js";
 import type { RedditSocialMention } from "../types/marketResearch.js";
-import { simpleSocialSentiment } from "../utils/socialSentiment.js";
+import { labelSocialText } from "../utils/socialSentiment.js";
 
 const TOKEN_URL = "https://www.reddit.com/api/v1/access_token";
 const OAUTH_BASE = "https://oauth.reddit.com";
@@ -127,6 +127,7 @@ function postToMention(post: RedditOAuthPost): RedditSocialMention | null {
     return null;
   }
   const text = `${post.title} ${(post.selftext ?? "").slice(0, 500)}`;
+  const label = labelSocialText(text);
   return {
     source: "reddit",
     subreddit: post.subreddit ?? "unknown",
@@ -136,7 +137,8 @@ function postToMention(post: RedditOAuthPost): RedditSocialMention | null {
     numComments: post.num_comments ?? 0,
     url: `https://reddit.com${post.permalink ?? ""}`,
     createdAt: new Date(post.created_utc * 1000).toISOString(),
-    sentiment: simpleSocialSentiment(text),
+    sentiment: label.sentiment,
+    sentimentSource: label.sentimentSource,
   };
 }
 

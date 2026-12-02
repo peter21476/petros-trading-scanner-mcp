@@ -516,7 +516,7 @@ export function registerTools(server: McpServer): void {
     "get_social_sentiment",
     {
       description:
-        "Aggregate social sentiment from Reddit (OAuth API when REDDIT_CLIENT_ID/SECRET set, else public JSON), StockTwits, and optional Twitter/X via Apify. Read-only.",
+        "Aggregate social sentiment. StockTwits is cleaned and paginated across the lookback window. Reddit and Twitter run only when their credentials are configured; otherwise they are listed in sourcesSkipped. Read-only.",
       inputSchema: {
         symbols: socialSentimentInputSchema.shape.symbols,
         lookback_hours: socialSentimentInputSchema.shape.lookback_hours,

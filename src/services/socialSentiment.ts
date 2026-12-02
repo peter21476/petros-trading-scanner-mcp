@@ -1,5 +1,5 @@
 import { CACHE_TTL, getCachedWithMeta } from "./cache.js";
-import { safeFetchJson } from "./http.js";
+import { FetchError, fetchJson, safeFetchJson } from "./http.js";
 import {
   fetchRedditOAuthMentions,
   fetchRedditOAuthNewPosts,
@@ -7,12 +7,17 @@ import {
 } from "./redditOAuth.js";
 import { logger } from "../utils/logger.js";
 import {
+  cleanStocktwitsPosts,
+  coverageHours,
+  labelSocialText,
   mentionEngagement,
-  simpleSocialSentiment,
+  type RawStocktwitsPost,
 } from "../utils/socialSentiment.js";
 import type {
   RedditSocialMention,
+  SocialConfidence,
   SocialMention,
+  SocialOverallSentiment,
   SocialSentimentLabel,
   SocialSentimentResponse,
   SocialSentimentSource,
@@ -27,9 +32,8 @@ const REDDIT_USER_AGENT =
 const REDDIT_HOSTS = ["https://www.reddit.com", "https://old.reddit.com"] as const;
 const STOCKTWITS_USER_AGENT = "Mozilla/5.0";
 const REDDIT_SUBREDDITS = ["wallstreetbets", "investing", "stocks", "options"] as const;
-const MAX_MENTIONS_PER_SYMBOL = 50;
-const TWITTER_SKIP_WARNING =
-  "Twitter/X requires APIFY_TOKEN env var (free tier available at apify.com)";
+const MENTIONS_RETURN_CAP = 30;
+const STOCKTWITS_FETCH_CAP = 100;
 
 interface RedditPostData {
   title?: string;
@@ -48,15 +52,19 @@ interface RedditSearchResponse {
 }
 
 interface StocktwitsMessage {
+  id?: number;
   body?: string;
   created_at?: string;
   likes?: { total?: number };
+  user?: { username?: string };
   entities?: {
-    sentiment?: { basic?: string };
+    sentiment?: { basic?: string } | null;
   };
+  symbols?: Array<{ symbol?: string }>;
 }
 
 interface StocktwitsResponse {
+  cursor?: { more?: boolean; max?: number };
   messages?: StocktwitsMessage[];
 }
 
@@ -78,75 +86,121 @@ function parseStocktwitsDate(value: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function normalizeStocktwitsSentiment(
-  label: string | undefined,
-  body: string,
-): SocialSentimentLabel {
-  const lower = (label ?? "").toLowerCase();
-  if (lower === "bullish") {
-    return "bullish";
+export interface SocialSummaryMeta {
+  fetchedCount: number;
+  duplicatesRemoved: number;
+  offTopicRemoved: number;
+  botRemoved: number;
+  requestedLookbackHours: number;
+  coverageHours: number;
+}
+
+function confidenceFor(cleanedPosts: number): SocialConfidence {
+  if (cleanedPosts >= 40) {
+    return "high";
   }
-  if (lower === "bearish") {
-    return "bearish";
+  if (cleanedPosts >= 15) {
+    return "medium";
   }
-  return simpleSocialSentiment(body);
+  return "low";
+}
+
+function percent(count: number, total: number): number {
+  if (total <= 0) {
+    return 0;
+  }
+  return Number(((count / total) * 100).toFixed(1));
+}
+
+function likesOf(mention: SocialMention): number {
+  return "likes" in mention ? mention.likes : 0;
 }
 
 /**
- * Aggregate mention stats for one symbol.
+ * Aggregate mention stats for one symbol. `mentions` must already be the
+ * cleaned set; the returned array is capped separately.
  */
 export function computeSocialSummary(
   symbol: string,
   mentions: SocialMention[],
+  meta?: SocialSummaryMeta,
 ): SocialSentimentSummary {
-  if (mentions.length === 0) {
-    return { symbol, totalMentions: 0 };
+  const cleanedPosts = mentions.length;
+  const confidence = confidenceFor(cleanedPosts);
+  const base = {
+    symbol,
+    totalMentions: cleanedPosts,
+    fetchedCount: meta?.fetchedCount ?? cleanedPosts,
+    cleanedPosts,
+    duplicatesRemoved: meta?.duplicatesRemoved ?? 0,
+    offTopicRemoved: meta?.offTopicRemoved ?? 0,
+    botRemoved: meta?.botRemoved ?? 0,
+    requestedLookbackHours: meta?.requestedLookbackHours,
+    coverageHours: meta?.coverageHours ?? 0,
+    confidence,
+  };
+
+  if (cleanedPosts === 0) {
+    return {
+      ...base,
+      bullishPct: 0,
+      bearishPct: 0,
+      neutralPct: 0,
+      taggedCount: 0,
+      taggedBullishPct: null,
+      taggedBearishPct: null,
+      overallSentiment: "insufficient data",
+      engagementScore: 0,
+      wsbMentions: 0,
+      buzzLevel: "low",
+      topPost: null,
+    };
   }
 
-  const sentiments = mentions.map((mention) => mention.sentiment);
-  const bullish = sentiments.filter((value) => value === "bullish").length;
-  const bearish = sentiments.filter((value) => value === "bearish").length;
-  const neutral = sentiments.filter((value) => value === "neutral").length;
-  const total = sentiments.length;
+  const bullish = mentions.filter((mention) => mention.sentiment === "bullish").length;
+  const bearish = mentions.filter((mention) => mention.sentiment === "bearish").length;
+  const neutral = mentions.filter((mention) => mention.sentiment === "neutral").length;
+  const tagged = mentions.filter((mention) => mention.sentimentSource === "user_tag");
+  const taggedBullish = tagged.filter((mention) => mention.sentiment === "bullish").length;
+  const taggedBearish = tagged.filter((mention) => mention.sentiment === "bearish").length;
 
-  const bullPct = Number(((bullish / total) * 100).toFixed(1));
-  const bearPct = Number(((bearish / total) * 100).toFixed(1));
-  const neutralPct = Number(((neutral / total) * 100).toFixed(1));
+  let overallSentiment: SocialOverallSentiment = "neutral";
+  if (confidence === "low") {
+    overallSentiment = "insufficient data";
+  } else {
+    const bullPct = percent(bullish, cleanedPosts);
+    const bearPct = percent(bearish, cleanedPosts);
+    if (bullPct > 55) {
+      overallSentiment = "bullish";
+    } else if (bearPct > 55) {
+      overallSentiment = "bearish";
+    }
+  }
 
-  const engagementScore = mentions.reduce(
-    (sum, mention) => sum + mentionEngagement(mention),
-    0,
+  const newestFirst = [...mentions].sort(
+    (left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt),
   );
-
-  let overallSentiment: SocialSentimentLabel = "neutral";
-  if (bullPct > 55) {
-    overallSentiment = "bullish";
-  } else if (bearPct > 55) {
-    overallSentiment = "bearish";
+  let topPost: SocialMention | null = null;
+  for (const mention of newestFirst) {
+    if (!topPost || likesOf(mention) > likesOf(topPost)) {
+      topPost = mention;
+    }
   }
-
-  const wsbMentions = mentions.filter(
-    (mention) => mention.source === "reddit" && mention.subreddit === "wallstreetbets",
-  ).length;
-
-  const topPost =
-    mentions.reduce<SocialMention | null>((best, mention) => {
-      if (!best) {
-        return mention;
-      }
-      return mentionEngagement(mention) > mentionEngagement(best) ? mention : best;
-    }, null) ?? null;
 
   return {
-    symbol,
-    totalMentions: total,
-    bullishPct: bullPct,
-    bearishPct: bearPct,
-    neutralPct: neutralPct,
+    ...base,
+    bullishPct: percent(bullish, cleanedPosts),
+    bearishPct: percent(bearish, cleanedPosts),
+    neutralPct: percent(neutral, cleanedPosts),
+    taggedCount: tagged.length,
+    taggedBullishPct: tagged.length === 0 ? null : percent(taggedBullish, tagged.length),
+    taggedBearishPct: tagged.length === 0 ? null : percent(taggedBearish, tagged.length),
     overallSentiment,
-    engagementScore,
-    wsbMentions,
-    buzzLevel: total > 20 ? "high" : total > 5 ? "medium" : "low",
+    engagementScore: mentions.reduce((sum, mention) => sum + mentionEngagement(mention), 0),
+    wsbMentions: mentions.filter(
+      (mention) => mention.source === "reddit" && mention.subreddit === "wallstreetbets",
+    ).length,
+    buzzLevel: cleanedPosts > 20 ? "high" : cleanedPosts > 5 ? "medium" : "low",
     topPost,
   };
 }
@@ -212,6 +266,7 @@ async function fetchRedditMentions(
           }
 
           const text = `${p.title} ${(p.selftext ?? "").slice(0, 500)}`;
+          const label = labelSocialText(text);
           subredditPosts.push({
             source: "reddit",
             subreddit,
@@ -221,7 +276,8 @@ async function fetchRedditMentions(
             numComments: p.num_comments ?? 0,
             url: `https://reddit.com${p.permalink ?? ""}`,
             createdAt: new Date(p.created_utc * 1000).toISOString(),
-            sentiment: simpleSocialSentiment(text),
+            sentiment: label.sentiment,
+            sentimentSource: label.sentimentSource,
           });
         }
         break;
@@ -249,47 +305,93 @@ async function fetchRedditMentions(
   return { mentions, warnings };
 }
 
-async function fetchStocktwitsMentions(
+async function fetchStocktwitsMessages(
   symbol: string,
   cutoffMs: number,
-): Promise<StocktwitsSocialMention[]> {
-  const mentions: StocktwitsSocialMention[] = [];
-  const url = `https://api.stocktwits.com/api/2/streams/symbol/${encodeURIComponent(symbol)}.json`;
+): Promise<{ messages: RawStocktwitsPost[]; warning: string | null }> {
+  const messages: RawStocktwitsPost[] = [];
+  let maxId: number | undefined;
+  let warning: string | null = null;
 
-  try {
-    const data = await safeFetchJson<StocktwitsResponse>(url, {
-      headers: { "User-Agent": STOCKTWITS_USER_AGENT },
-    });
-    const messages = data?.messages ?? [];
+  while (messages.length < STOCKTWITS_FETCH_CAP) {
+    const url = new URL(
+      `https://api.stocktwits.com/api/2/streams/symbol/${encodeURIComponent(symbol)}.json`,
+    );
+    if (maxId != null) {
+      url.searchParams.set("max", String(maxId));
+    }
 
-    for (const msg of messages) {
+    let data: StocktwitsResponse;
+    try {
+      data = await fetchJson<StocktwitsResponse>(
+        url.toString(),
+        { headers: { "User-Agent": STOCKTWITS_USER_AGENT, Accept: "application/json" } },
+        10_000,
+      );
+    } catch (error) {
+      if (error instanceof FetchError && error.status === 429) {
+        warning = `StockTwits rate limited (HTTP 429) for ${symbol}; returning the posts already fetched.`;
+      } else {
+        warning = `StockTwits fetch failed for ${symbol}: ${error instanceof Error ? error.message : String(error)}`;
+        logger.debug("[social_sentiment] StockTwits fetch failed", {
+          symbol,
+          error: String(error),
+        });
+      }
+      break;
+    }
+
+    const batch = data.messages ?? [];
+    if (batch.length === 0) {
+      break;
+    }
+
+    for (const msg of batch) {
+      if (messages.length >= STOCKTWITS_FETCH_CAP) {
+        break;
+      }
       if (!msg.body || !msg.created_at) {
         continue;
       }
-      const createdMs = parseStocktwitsDate(msg.created_at);
-      if (createdMs < cutoffMs) {
-        continue;
-      }
-
-      mentions.push({
-        source: "stocktwits",
-        text: msg.body.slice(0, 200),
+      messages.push({
+        body: msg.body,
+        createdMs: parseStocktwitsDate(msg.created_at),
         likes: msg.likes?.total ?? 0,
-        createdAt: new Date(createdMs).toISOString(),
-        sentiment: normalizeStocktwitsSentiment(
-          msg.entities?.sentiment?.basic,
-          msg.body,
-        ),
+        username: msg.user?.username ?? "",
+        userTag: msg.entities?.sentiment?.basic ?? null,
+        symbols: (msg.symbols ?? [])
+          .map((item) => item.symbol ?? "")
+          .filter((item) => item.length > 0),
       });
     }
-  } catch (error) {
-    logger.debug("[social_sentiment] StockTwits fetch failed", {
-      symbol,
-      error: String(error),
-    });
+
+    const oldest = batch[batch.length - 1];
+    const oldestMs = oldest?.created_at ? parseStocktwitsDate(oldest.created_at) : 0;
+    if (oldestMs > 0 && oldestMs < cutoffMs) {
+      break;
+    }
+    if (!data.cursor?.more || data.cursor.max == null) {
+      break;
+    }
+    if (maxId != null && data.cursor.max >= maxId) {
+      break;
+    }
+    maxId = data.cursor.max;
   }
 
-  return mentions;
+  const oldestKept = messages[messages.length - 1]?.createdMs ?? 0;
+  if (
+    !warning &&
+    messages.length >= STOCKTWITS_FETCH_CAP &&
+    oldestKept >= cutoffMs
+  ) {
+    warning = `StockTwits fetched ${STOCKTWITS_FETCH_CAP} messages for ${symbol} before the ${Math.round((Date.now() - cutoffMs) / 3_600_000)}-hour lookback was covered.`;
+  }
+
+  return {
+    messages: messages.filter((message) => message.createdMs >= cutoffMs),
+    warning,
+  };
 }
 
 async function fetchTwitterMentions(
@@ -298,7 +400,7 @@ async function fetchTwitterMentions(
 ): Promise<{ mentions: TwitterSocialMention[]; warning: string | null }> {
   const token = process.env.APIFY_TOKEN?.trim();
   if (!token) {
-    return { mentions: [], warning: TWITTER_SKIP_WARNING };
+    return { mentions: [], warning: null };
   }
 
   const url = `https://api.apify.com/v2/acts/apidojo~tweet-scraper/run-sync-get-dataset-items?token=${encodeURIComponent(token)}`;
@@ -333,13 +435,15 @@ async function fetchTwitterMentions(
         continue;
       }
 
+      const label = labelSocialText(tweet.text);
       mentions.push({
         source: "twitter",
-        text: tweet.text.slice(0, 200),
+        text: tweet.text.slice(0, 500),
         likes: tweet.likeCount ?? 0,
         retweets: tweet.retweetCount ?? 0,
         createdAt: new Date(createdMs).toISOString(),
-        sentiment: simpleSocialSentiment(tweet.text),
+        sentiment: label.sentiment,
+        sentimentSource: label.sentimentSource,
       });
     }
 
@@ -353,55 +457,115 @@ async function fetchTwitterMentions(
 }
 
 function buildSourceLabel(sources: SocialSentimentSource[]): string {
-  return sources.join(" + ");
+  return sources.length > 0 ? sources.join(" + ") : "none";
+}
+
+function toStocktwitsMention(post: {
+  text: string;
+  createdMs: number;
+  likes: number;
+  sentiment: SocialSentimentLabel;
+  sentimentSource: StocktwitsSocialMention["sentimentSource"];
+}): StocktwitsSocialMention {
+  return {
+    source: "stocktwits",
+    text: post.text.slice(0, 500),
+    likes: post.likes,
+    createdAt: new Date(post.createdMs).toISOString(),
+    sentiment: post.sentiment,
+    sentimentSource: post.sentimentSource,
+  };
 }
 
 async function fetchSymbolSentiment(
   symbol: string,
   lookbackHours: number,
   sources: SocialSentimentSource[],
-): Promise<{ result: SymbolSocialSentiment; warnings: string[] }> {
+): Promise<{ result: SymbolSocialSentiment; warnings: string[]; returned: SocialSentimentSource[] }> {
   const upper = symbol.toUpperCase();
   const cutoffMs = Date.now() - lookbackHours * 60 * 60 * 1000;
   const warnings: string[] = [];
-  const mentions: SocialMention[] = [];
+  const returned: SocialSentimentSource[] = [];
 
   try {
-    if (sources.includes("reddit")) {
-      const reddit = await fetchRedditMentions(upper, cutoffMs);
-      mentions.push(...reddit.mentions);
-      warnings.push(...reddit.warnings);
-    }
+    const mentions: SocialMention[] = [];
+    let fetchedCount = 0;
+    let duplicatesRemoved = 0;
+    let offTopicRemoved = 0;
+    let botRemoved = 0;
+
     if (sources.includes("stocktwits")) {
-      mentions.push(...(await fetchStocktwitsMentions(upper, cutoffMs)));
+      const stocktwits = await fetchStocktwitsMessages(upper, cutoffMs);
+      if (stocktwits.warning) {
+        warnings.push(stocktwits.warning);
+      }
+      if (stocktwits.messages.length > 0) {
+        returned.push("stocktwits");
+      }
+      const cleaned = cleanStocktwitsPosts(upper, stocktwits.messages);
+      fetchedCount += stocktwits.messages.length;
+      duplicatesRemoved += cleaned.duplicatesRemoved;
+      offTopicRemoved += cleaned.offTopicRemoved;
+      botRemoved += cleaned.botRemoved;
+      mentions.push(...cleaned.posts.map(toStocktwitsMention));
     }
-    if (sources.includes("twitter")) {
+
+    if (sources.includes("reddit") && isRedditOAuthEnabled()) {
+      const reddit = await fetchRedditMentions(upper, cutoffMs);
+      warnings.push(...reddit.warnings);
+      if (reddit.mentions.length > 0) {
+        returned.push("reddit");
+      }
+      fetchedCount += reddit.mentions.length;
+      mentions.push(...reddit.mentions);
+    }
+
+    if (sources.includes("twitter") && process.env.APIFY_TOKEN?.trim()) {
       const twitter = await fetchTwitterMentions(upper, cutoffMs);
-      mentions.push(...twitter.mentions);
       if (twitter.warning) {
         warnings.push(twitter.warning);
       }
+      if (twitter.mentions.length > 0) {
+        returned.push("twitter");
+      }
+      fetchedCount += twitter.mentions.length;
+      mentions.push(...twitter.mentions);
     }
 
-    mentions.sort(
-      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
-    );
+    mentions.sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
+    const summary = computeSocialSummary(upper, mentions, {
+      fetchedCount,
+      duplicatesRemoved,
+      offTopicRemoved,
+      botRemoved,
+      requestedLookbackHours: lookbackHours,
+      coverageHours: coverageHours(mentions.map((mention) => Date.parse(mention.createdAt))),
+    });
 
     return {
       warnings,
+      returned,
       result: {
         symbol: upper,
-        summary: computeSocialSummary(upper, mentions),
-        mentions: mentions.slice(0, MAX_MENTIONS_PER_SYMBOL),
+        summary,
+        mentions: mentions.slice(0, MENTIONS_RETURN_CAP),
       },
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
       warnings: [`Social sentiment fetch failed for ${upper}: ${message}`],
+      returned,
       result: {
         symbol: upper,
-        summary: { symbol: upper, totalMentions: 0 },
+        summary: computeSocialSummary(upper, [], {
+          fetchedCount: 0,
+          duplicatesRemoved: 0,
+          offTopicRemoved: 0,
+          botRemoved: 0,
+          requestedLookbackHours: lookbackHours,
+          coverageHours: 0,
+        }),
         mentions: [],
         error: message,
       },
@@ -422,46 +586,50 @@ export async function getSocialSentiment(
       ? sources
       : (["reddit", "stocktwits", "twitter"] as SocialSentimentSource[]);
 
-  const key = `social:${symbols.join(",")}:${lookbackHours}:${activeSources.join(",")}`;
+  const sourcesSkipped: SocialSentimentSource[] = [];
+  if (activeSources.includes("reddit") && !isRedditOAuthEnabled()) {
+    sourcesSkipped.push("reddit");
+  }
+  if (activeSources.includes("twitter") && !process.env.APIFY_TOKEN?.trim()) {
+    sourcesSkipped.push("twitter");
+  }
+  const runnable = activeSources.filter((source) => !sourcesSkipped.includes(source));
+
+  const key = `social:v2:${symbols.join(",")}:${lookbackHours}:${activeSources.join(",")}`;
   const { data, fromCache, cachedAt } = await getCachedWithMeta(
     key,
     CACHE_TTL.MARKET_DATA_MS,
     async () => {
       const warnings: string[] = [];
-      if (
-        activeSources.includes("twitter") &&
-        !process.env.APIFY_TOKEN?.trim()
-      ) {
-        warnings.push(TWITTER_SKIP_WARNING);
-      }
-
+      const returned = new Set<SocialSentimentSource>();
       const results: SymbolSocialSentiment[] = [];
       for (const symbol of symbols) {
-        const { result, warnings: symbolWarnings } = await fetchSymbolSentiment(
-          symbol,
-          lookbackHours,
-          activeSources,
-        );
-        warnings.push(...symbolWarnings);
-        results.push(result);
+        const fetched = await fetchSymbolSentiment(symbol, lookbackHours, runnable);
+        warnings.push(...fetched.warnings);
+        for (const source of fetched.returned) {
+          returned.add(source);
+        }
+        results.push(fetched.result);
       }
 
-      return { results, warnings };
+      return {
+        results,
+        warnings: [...new Set(warnings)],
+        sources: [...returned],
+      };
     },
   );
 
   return {
     timestamp: new Date().toISOString(),
-    source: buildSourceLabel(
-      activeSources.filter(
-        (source) => source !== "twitter" || Boolean(process.env.APIFY_TOKEN?.trim()),
-      ),
-    ),
+    source: buildSourceLabel(data.sources),
     dataFreshness: fromCache ? "cached" : "fresh",
     warnings: data.warnings,
     cached: fromCache,
     cachedAt,
     lookbackHours,
+    requestedLookbackHours: lookbackHours,
+    sourcesSkipped,
     results: data.results,
   };
 }

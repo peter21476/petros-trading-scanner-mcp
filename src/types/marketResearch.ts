@@ -257,6 +257,9 @@ export interface PriceAlertsResponse {
 
 export type SocialSentimentSource = "reddit" | "stocktwits" | "twitter";
 export type SocialSentimentLabel = "bullish" | "bearish" | "neutral";
+export type SocialSentimentOrigin = "user_tag" | "keyword" | "none";
+export type SocialConfidence = "low" | "medium" | "high";
+export type SocialOverallSentiment = SocialSentimentLabel | "insufficient data";
 
 export interface RedditSocialMention {
   source: "reddit";
@@ -268,6 +271,7 @@ export interface RedditSocialMention {
   url: string;
   createdAt: string;
   sentiment: SocialSentimentLabel;
+  sentimentSource: SocialSentimentOrigin;
 }
 
 export interface StocktwitsSocialMention {
@@ -276,6 +280,7 @@ export interface StocktwitsSocialMention {
   likes: number;
   createdAt: string;
   sentiment: SocialSentimentLabel;
+  sentimentSource: SocialSentimentOrigin;
 }
 
 export interface TwitterSocialMention {
@@ -285,6 +290,7 @@ export interface TwitterSocialMention {
   retweets: number;
   createdAt: string;
   sentiment: SocialSentimentLabel;
+  sentimentSource: SocialSentimentOrigin;
 }
 
 export type SocialMention =
@@ -295,10 +301,21 @@ export type SocialMention =
 export interface SocialSentimentSummary {
   symbol: string;
   totalMentions: number;
+  fetchedCount?: number;
+  cleanedPosts?: number;
+  duplicatesRemoved?: number;
+  offTopicRemoved?: number;
+  botRemoved?: number;
   bullishPct?: number;
   bearishPct?: number;
   neutralPct?: number;
-  overallSentiment?: SocialSentimentLabel;
+  taggedCount?: number;
+  taggedBullishPct?: number | null;
+  taggedBearishPct?: number | null;
+  confidence?: SocialConfidence;
+  overallSentiment?: SocialOverallSentiment;
+  requestedLookbackHours?: number;
+  coverageHours?: number;
   engagementScore?: number;
   wsbMentions?: number;
   buzzLevel?: "high" | "medium" | "low";
@@ -320,6 +337,8 @@ export interface SocialSentimentResponse {
   cached?: boolean;
   cachedAt?: string | null;
   lookbackHours: number;
+  requestedLookbackHours: number;
+  sourcesSkipped: SocialSentimentSource[];
   results: SymbolSocialSentiment[];
 }
 
