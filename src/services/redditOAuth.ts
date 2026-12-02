@@ -139,6 +139,7 @@ function postToMention(post: RedditOAuthPost): RedditSocialMention | null {
     createdAt: new Date(post.created_utc * 1000).toISOString(),
     sentiment: label.sentiment,
     sentimentSource: label.sentimentSource,
+    countedInStats: true,
   };
 }
 

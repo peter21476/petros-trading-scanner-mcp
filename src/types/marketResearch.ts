@@ -272,6 +272,7 @@ export interface RedditSocialMention {
   createdAt: string;
   sentiment: SocialSentimentLabel;
   sentimentSource: SocialSentimentOrigin;
+  countedInStats?: boolean;
 }
 
 export interface StocktwitsSocialMention {
@@ -281,6 +282,7 @@ export interface StocktwitsSocialMention {
   createdAt: string;
   sentiment: SocialSentimentLabel;
   sentimentSource: SocialSentimentOrigin;
+  countedInStats?: boolean;
 }
 
 export interface TwitterSocialMention {
@@ -291,12 +293,22 @@ export interface TwitterSocialMention {
   createdAt: string;
   sentiment: SocialSentimentLabel;
   sentimentSource: SocialSentimentOrigin;
+  countedInStats?: boolean;
 }
 
 export type SocialMention =
   | RedditSocialMention
   | StocktwitsSocialMention
   | TwitterSocialMention;
+
+export interface SocialBotReasons {
+  promo: number;
+  article: number;
+  template: number;
+  newAccount: number;
+  automated: number;
+  repeated: number;
+}
 
 export interface SocialSentimentSummary {
   symbol: string;
@@ -306,16 +318,21 @@ export interface SocialSentimentSummary {
   duplicatesRemoved?: number;
   offTopicRemoved?: number;
   botRemoved?: number;
+  botReasons?: SocialBotReasons;
+  distinctAuthors?: number;
   bullishPct?: number;
   bearishPct?: number;
   neutralPct?: number;
   taggedCount?: number;
   taggedBullishPct?: number | null;
   taggedBearishPct?: number | null;
+  taggedConfidence?: SocialConfidence;
+  taggedNote?: string | null;
   confidence?: SocialConfidence;
   overallSentiment?: SocialOverallSentiment;
   requestedLookbackHours?: number;
   coverageHours?: number;
+  coverageNote?: string | null;
   engagementScore?: number;
   wsbMentions?: number;
   buzzLevel?: "high" | "medium" | "low";
