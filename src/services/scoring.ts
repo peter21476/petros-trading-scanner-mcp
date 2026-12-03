@@ -798,16 +798,20 @@ function determinePositionAction(input: {
 
 const REGULAR_SESSION_CONFIRMATION_PERCENT = 1.5;
 
-function hasRegularSessionConfirmation(signal: WatchlistSignal): boolean {
-  if (quoteSession(detectMarketSession()) !== "regular") {
+function hasRegularSessionConfirmation(signal: WatchlistSignal, now = new Date()): boolean {
+  if (quoteSession(detectMarketSession(now)) !== "regular") {
     return false;
   }
   const change = signal.sessionChangePercent ?? signal.changePercent;
   return change != null && Math.abs(change) > REGULAR_SESSION_CONFIRMATION_PERCENT;
 }
 
-function limitActionForSession(action: PositionAction, signal: WatchlistSignal): PositionAction {
-  const phase = quoteSession(detectMarketSession());
+function limitActionForSession(
+  action: PositionAction,
+  signal: WatchlistSignal,
+  now = new Date(),
+): PositionAction {
+  const phase = quoteSession(detectMarketSession(now));
   if (phase === "premarket") {
     if (action === "exit" || action === "trim") {
       return "watch";
@@ -817,7 +821,7 @@ function limitActionForSession(action: PositionAction, signal: WatchlistSignal):
     }
     return action;
   }
-  if (phase === "regular" && !hasRegularSessionConfirmation(signal)) {
+  if (phase === "regular" && !hasRegularSessionConfirmation(signal, now)) {
     if (action === "exit") {
       return "watch";
     }
@@ -1090,11 +1094,13 @@ export function reviewPosition(input: {
   sources?: PositionReviewResponse["sources"];
   warnings?: string[];
   earningsRisk?: string | null;
+  now?: Date;
 }): PositionReviewResponse {
   const symbol = input.symbol.toUpperCase();
   const pnlPercent = computePnlPercent(input.costBasis, input.currentValue);
   const context = analyzeSymbolReviewContext(symbol, input.signal);
 
+  const now = input.now ?? new Date();
   const action = limitActionForSession(
     determinePositionAction({
       context,
@@ -1104,6 +1110,7 @@ export function reviewPosition(input: {
       pnlPercent,
     }),
     input.signal,
+    now,
   );
 
   const thesis = buildPositionThesis({
@@ -1149,9 +1156,10 @@ export function reviewPosition(input: {
       action,
     }),
     staleInputs,
+    now,
   );
   const warnings = [...(input.warnings ?? [])];
-  const phase = quoteSession(detectMarketSession());
+  const phase = quoteSession(detectMarketSession(now));
   const capReasons: string[] = [];
   if (staleInputs && (phase === "premarket" || phase === "regular")) {
     capReasons.push(PRIOR_SESSION_CONFIDENCE_WARNING);
@@ -1160,6 +1168,9 @@ export function reviewPosition(input: {
     capReasons.push(
       `Confidence capped at 50 because market bias confidence is ${input.marketBias.confidence}.`,
     );
+  }
+  if (phase === "premarket") {
+    capReasons.push("Premarket confidence capped at 50");
   }
   const cappedConfidence = capReasons.length > 0 ? Math.min(confidence, 50) : confidence;
   warnings.push(...capReasons);

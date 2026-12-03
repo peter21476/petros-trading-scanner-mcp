@@ -141,7 +141,12 @@ export interface BestTradesTodayResponse {
   cached?: boolean;
   cachedAt?: string | null;
   elapsedMs?: number;
-  stages?: Array<{ stage: string; durationMs: number }>;
+  stages?: Array<{
+    stage: string;
+    durationMs: number;
+    cacheHits?: number;
+    cacheMisses?: number;
+  }>;
   error?: string;
   failingStage?: string;
 }

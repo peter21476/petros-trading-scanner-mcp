@@ -1,5 +1,7 @@
 import { safeFetchFinvizHomepage } from "./finviz.js";
 import { fetchQuotes, type FetchQuotesOptions } from "./quotes.js";
+import { getPremarketQuotes } from "./premarketQuotes.js";
+import { detectMarketSession } from "../utils/marketSession.js";
 import {
   computeMarketBias,
   computeSemiconductorStrength,
@@ -76,12 +78,15 @@ export async function loadTradingContext(
   ];
 
   stageStarted = Date.now();
+  const premarketBatch =
+    detectMarketSession() === "premarket" ? await getPremarketQuotes(quoteSymbols) : undefined;
   const quoteResult = await fetchQuotes(quoteSymbols, {
     finvizSnapshot: options?.quotes?.finvizSnapshot ?? finviz.data ?? null,
     deadlineAt: options?.quotes?.deadlineAt,
     concurrency: options?.quotes?.concurrency,
     perCallTimeoutMs: options?.quotes?.perCallTimeoutMs,
     skipCorroboration: options?.quotes?.skipCorroboration,
+    premarketBatch,
   });
   stages.push({ stage: "context_quotes", durationMs: Date.now() - stageStarted });
   stages.push(...quoteResult.stages);

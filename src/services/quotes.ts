@@ -32,9 +32,9 @@ import { getRateLimitedSources, isYahooRateLimited } from "../utils/yahooRateLim
 import { mapWithConcurrency } from "../utils/asyncPool.js";
 import { logger } from "../utils/logger.js";
 import {
-  fetchPremarketOverlayQuotes,
-  PREMARKET_OVERLAY_TIMEOUT_MS,
-} from "./nasdaqPremarket.js";
+  getPremarketQuotes,
+  type PremarketQuoteBatch,
+} from "./premarketQuotes.js";
 
 const QUOTE_RETRY_DELAY_MS = 400;
 
@@ -354,27 +354,22 @@ function mergeQuote(
 async function fillPremarketQuotes(
   quotes: Map<string, YahooQuote>,
   symbols: string[],
-  options: FetchQuotesOptions | undefined,
-  warnings: string[],
-): Promise<void> {
+  batch: PremarketQuoteBatch | undefined,
+): Promise<PremarketQuoteBatch | null> {
   if (detectMarketSession() !== "premarket") {
-    return;
+    return null;
   }
 
   const missing = symbols.filter((symbol) => quotes.get(symbol)?.preMarketPrice == null);
-  if (missing.length === 0) {
-    return;
-  }
-  if (quoteBudgetExhausted(options)) {
-    warnings.push("Skipped premarket quote overlay after the time budget");
-    return;
+  const overlay = await coverPremarketSymbols(missing, batch);
+  if (!overlay) {
+    return null;
   }
 
-  const started = Date.now();
-  const overlay = await fetchPremarketOverlayQuotes(missing, () =>
-    Math.min(PREMARKET_OVERLAY_TIMEOUT_MS, quoteTimeout(options)),
-  );
   for (const [symbol, nasdaqQuote] of overlay.quotes) {
+    if (quotes.get(symbol)?.preMarketPrice != null) {
+      continue;
+    }
     const existing = quotes.get(symbol);
     quotes.set(
       symbol,
@@ -383,21 +378,16 @@ async function fillPremarketQuotes(
   }
 
   const unresolved = missing.filter((symbol) => !overlay.quotes.has(symbol));
-  if (unresolved.length > 0 && quoteBudgetExhausted(options)) {
-    warnings.push(
-      `Skipped premarket quote overlay after the time budget: ${unresolved.join(", ")}`,
-    );
-  }
   logger.info("[quotes] stage", {
     stage: "premarket_overlay",
-    durationMs: Date.now() - started,
+    durationMs: overlay.durationMs,
     symbols: missing.length,
-    resolved: overlay.quotes.size,
+    resolved: missing.length - unresolved.length,
     priorSession: unresolved.length,
-    requests: overlay.requests,
-    failedRequests: overlay.failedRequests,
-    retried: overlay.retried,
+    cacheHits: overlay.cacheHits,
+    cacheMisses: overlay.cacheMisses,
   });
+  return overlay;
 }
 
 async function corroborateWithNasdaq(
@@ -503,6 +493,35 @@ export interface FetchQuotesOptions {
   perCallTimeoutMs?: number;
   /** Skip the sequential Nasdaq corroboration pass. */
   skipCorroboration?: boolean;
+  /** Shared premarket read. Callers that already called getPremarketQuotes pass it through. */
+  premarketBatch?: PremarketQuoteBatch;
+}
+
+async function coverPremarketSymbols(
+  missing: string[],
+  batch: PremarketQuoteBatch | undefined,
+): Promise<PremarketQuoteBatch | null> {
+  if (!batch) {
+    return missing.length === 0 ? null : getPremarketQuotes(missing);
+  }
+  const covered = new Set(batch.requested);
+  const extras = missing.filter((symbol) => !covered.has(symbol));
+  if (extras.length === 0) {
+    return batch;
+  }
+  const more = await getPremarketQuotes(extras);
+  const quotes = new Map(batch.quotes);
+  for (const [symbol, quote] of more.quotes) {
+    quotes.set(symbol, quote);
+  }
+  return {
+    quotes,
+    requested: [...batch.requested, ...more.requested],
+    cacheHits: batch.cacheHits + more.cacheHits,
+    cacheMisses: batch.cacheMisses + more.cacheMisses,
+    missing: [...new Set([...batch.missing, ...more.missing])],
+    durationMs: batch.durationMs + more.durationMs,
+  };
 }
 
 function quoteTimeout(options?: FetchQuotesOptions): number {
@@ -536,7 +555,12 @@ export async function fetchQuotes(
     rateLimitedSources: Array<{ source: string; until: string }>;
     bySourceQuality: Partial<Record<SourceQuality, number>>;
   };
-  stages: Array<{ stage: string; durationMs: number }>;
+  stages: Array<{
+    stage: string;
+    durationMs: number;
+    cacheHits?: number;
+    cacheMisses?: number;
+  }>;
 }> {
   const unique = [...new Set(symbols.map((symbol) => symbol.toUpperCase()))].sort();
   const bounded =
@@ -547,7 +571,12 @@ export async function fetchQuotes(
 
   const compute = async () => {
     const warnings: string[] = [];
-    const stages: Array<{ stage: string; durationMs: number }> = [];
+    const stages: Array<{
+      stage: string;
+      durationMs: number;
+      cacheHits?: number;
+      cacheMisses?: number;
+    }> = [];
     const resolved = new Map<string, YahooQuote>();
     const providersAttempted = new Set<string>();
 
@@ -615,10 +644,32 @@ export async function fetchQuotes(
     stillMissing = stillMissing.filter((symbol) => !alphaBatch.has(symbol));
 
     let nasdaqBatch = new Map<string, YahooQuote>();
+    let sharedPremarket = options?.premarketBatch;
     if (stillMissing.length > 0 && quoteBudgetExhausted(options)) {
       warnings.push(
         `Skipped nasdaq_batch after the time budget: ${stillMissing.join(", ")}`,
       );
+    } else if (stillMissing.length > 0 && detectMarketSession() === "premarket") {
+      providersAttempted.add("Nasdaq");
+      const nasdaqStarted = Date.now();
+      if (!sharedPremarket) {
+        sharedPremarket = await getPremarketQuotes(stillMissing);
+      }
+      for (const symbol of stillMissing) {
+        const quote = sharedPremarket.quotes.get(symbol);
+        if (quote) {
+          nasdaqBatch.set(symbol, quote);
+        }
+      }
+      logger.info("[quotes] stage", {
+        stage: "nasdaq_batch",
+        durationMs: Date.now() - nasdaqStarted,
+        requested: stillMissing.length,
+        resolved: nasdaqBatch.size,
+        cacheHits: sharedPremarket.cacheHits,
+        cacheMisses: sharedPremarket.cacheMisses,
+        source: "premarket_quotes",
+      });
     } else if (stillMissing.length > 0) {
       providersAttempted.add("Nasdaq");
       const nasdaqStarted = Date.now();
@@ -787,9 +838,13 @@ export async function fetchQuotes(
       });
     }
 
-    const overlayStarted = Date.now();
-    await fillPremarketQuotes(resolved, unique, options, warnings);
-    stages.push({ stage: "premarket_overlay", durationMs: Date.now() - overlayStarted });
+    const overlay = await fillPremarketQuotes(resolved, unique, sharedPremarket);
+    stages.push({
+      stage: "premarket_overlay",
+      durationMs: overlay?.durationMs ?? 0,
+      cacheHits: overlay?.cacheHits ?? 0,
+      cacheMisses: overlay?.cacheMisses ?? 0,
+    });
 
     if (options?.skipCorroboration || quoteBudgetExhausted(options)) {
       stages.push({ stage: "nasdaq_corroboration", durationMs: 0 });

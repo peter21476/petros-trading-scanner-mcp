@@ -447,7 +447,9 @@ function scoreCandidate(input: {
       ...(symbolIsPriorSession
         ? [
             PRIOR_SESSION_SUMMARY,
-            "Confidence capped at 50 because this quote is the prior session.",
+            detectMarketSession() === "premarket"
+              ? "Premarket quote unavailable; using prior session."
+              : "Confidence capped at 50 because this quote is the prior session.",
           ]
         : []),
       ...buildCandidateRisks({

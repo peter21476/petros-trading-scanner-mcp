@@ -149,6 +149,7 @@ describe("resolveSessionQuote", () => {
   it("does not exit or add a position from a small premarket move", () => {
     const review = reviewPosition({
       symbol: "AVGO",
+      now: PREMARKET,
       signal: {
         symbol: "AVGO",
         score: 3,
@@ -178,17 +179,78 @@ describe("resolveSessionQuote", () => {
       }),
     });
 
+    assert.equal(review.action, "watch");
     assert.notEqual(review.action, "exit");
     assert.notEqual(review.action, "add");
-    if (quoteSession(detectMarketSession()) === "premarket") {
-      assert.equal(review.action, "watch");
-      assert.match(review.thesis, /Premarket-only review/);
-    }
+    assert.match(review.thesis, /Premarket-only review/);
+    assert.ok(review.warnings?.includes("Premarket confidence capped at 50"));
     assert.ok(review.confidence <= 50);
     assert.ok(review.risks.some((risk) => risk === "Earnings Dec 9 after close"));
     assert.ok(
       review.warnings?.some((warning) => warning.includes("market bias confidence is 32")),
     );
+  });
+
+  it("caps premarket position reviews at 50 and blocks exit and add", () => {
+    const signal = {
+      symbol: "AVGO",
+      score: 8,
+      bias: "bullish" as const,
+      reasons: [],
+      riskFlags: [],
+      changePercent: 1.2,
+      usingPriorSession: false,
+      confidence: 90,
+      dataFreshness: "premarket_live" as const,
+    };
+    const semiconductorStrength = {
+      ...neutralSemiconductorStrength(),
+      strength: "strong" as const,
+      sectorScore: 8,
+      bias: "bullish" as const,
+      confidence: 90,
+      usingPriorSession: false,
+    };
+    const marketBias = { bias: "bullish" as const, score: 7, confidence: 80, reasons: ["futures up"] };
+    const premarket = reviewPosition({
+      symbol: "AVGO",
+      now: PREMARKET,
+      signal,
+      marketBias,
+      semiconductorStrength,
+    });
+    const regular = reviewPosition({
+      symbol: "AVGO",
+      now: new Date("2026-12-03T16:00:00Z"),
+      signal,
+      marketBias,
+      semiconductorStrength,
+    });
+
+    assert.ok(regular.confidence > 50);
+    assert.equal(premarket.confidence, 50);
+    assert.ok(premarket.warnings?.includes("Premarket confidence capped at 50"));
+    assert.equal(premarket.action, "hold");
+    assert.notEqual(premarket.action, "add");
+
+    const exitReview = reviewPosition({
+      symbol: "AVGO",
+      now: PREMARKET,
+      costBasis: 100,
+      currentValue: 70,
+      signal: { ...signal, score: 3, bias: "bearish", confidence: 76 },
+      marketBias: { bias: "bearish", score: 3, confidence: 70, reasons: ["futures down"] },
+      semiconductorStrength: {
+        ...semiconductorStrength,
+        strength: "weak",
+        bias: "bearish",
+        confidence: 70,
+      },
+    });
+    assert.notEqual(exitReview.action, "exit");
+    assert.notEqual(exitReview.action, "add");
+    assert.equal(exitReview.confidence, 50);
+    assert.ok(exitReview.warnings?.includes("Premarket confidence capped at 50"));
   });
 
   it("does not cap confidence when the market is closed", () => {
