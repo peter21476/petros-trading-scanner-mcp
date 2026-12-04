@@ -426,6 +426,40 @@ export function computeTradeLevels(input: {
   };
 }
 
+/** Replace a flat stop with ATR distance, clamped to 3–10%. Targets stay 1.5 / 2.5 / 4 times that distance. */
+export function stopsFromVolatility(input: {
+  entryLow: number;
+  entryHigh: number;
+  atrPercent: number;
+}): {
+  stopLoss: { price: number; percentRisk: number; rationale: string };
+  profitTargets: { target1: number; target2: number; target3: number };
+  riskReward: { target1RR: number; target2RR: number; target3RR: number };
+} {
+  const raw = input.atrPercent;
+  const stopPct = clamp(raw, 3, 10);
+  const entryMid = (input.entryLow + input.entryHigh) / 2;
+  const stopPrice = roundPrice(entryMid * (1 - stopPct / 100));
+  const riskPerShare = Math.max(entryMid - stopPrice, 0);
+  return {
+    stopLoss: {
+      price: stopPrice,
+      percentRisk: Number(stopPct.toFixed(2)),
+      rationale: `Stop is ${stopPct.toFixed(1)}% below entry (${raw.toFixed(1)}% ATR(14) or recent daily range, clamped to 3–10%).`,
+    },
+    profitTargets: {
+      target1: roundPrice(entryMid + riskPerShare * 1.5),
+      target2: roundPrice(entryMid + riskPerShare * 2.5),
+      target3: roundPrice(entryMid + riskPerShare * 4),
+    },
+    riskReward: {
+      target1RR: riskPerShare > 0 ? 1.5 : 0,
+      target2RR: riskPerShare > 0 ? 2.5 : 0,
+      target3RR: riskPerShare > 0 ? 4 : 0,
+    },
+  };
+}
+
 export function deriveTradeBias(
   signal: WatchlistSignal,
   setupType: SetupType,

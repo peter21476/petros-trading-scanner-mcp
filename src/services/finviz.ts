@@ -9,10 +9,12 @@ import {
   type FinvizHomepageData,
   type HeadlineItem,
   type MarketBreadth,
+  type MoverStock,
   type SnapshotStock,
 } from "../types/market.js";
 import { logger } from "../utils/logger.js";
 import { enrichHeadline } from "../utils/newsAnalysis.js";
+import { easternWallTimeToUtc, getEasternDateKey } from "../utils/marketSession.js";
 
 const FINVIZ_HOME_URL = "https://finviz.com/";
 
@@ -339,6 +341,177 @@ export async function fetchFinvizEarnings(days: number): Promise<{
     earnings.sort((a, b) => a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol));
     return { earnings, warnings };
   });
+}
+
+const SCREENER_SIGNALS = {
+  leaders: "ta_topgainers",
+  laggards: "ta_toplosers",
+  mostActive: "ta_mostactive",
+} as const;
+
+/** Overview screener rows: ticker, price, change, and volume. */
+export function parseFinvizScreenerHtml(html: string): MoverStock[] {
+  const $ = cheerio.load(html);
+  const rows: MoverStock[] = [];
+
+  $(".fv-table_row").each((_, row) => {
+    const tickerCell = $(row).find('[data-column-id="ticker"]');
+    const symbol = (tickerCell.attr("data-ticker") || $(row).attr("data-row-key") || "")
+      .trim()
+      .toUpperCase();
+    if (!symbol || !/^[A-Z][A-Z0-9.]{0,9}$/.test(symbol)) {
+      return;
+    }
+    const company = $(row).find('[data-column-id="company"]').text().replace(/\s+/g, " ").trim();
+    rows.push({
+      symbol,
+      name: company,
+      price: parseNumber($(row).find('[data-column-id="price"]').text()),
+      change: null,
+      changePercent: parsePercent($(row).find('[data-column-id="change"]').text()),
+      volume: parseVolume($(row).find('[data-column-id="volume"]').text()),
+    });
+  });
+
+  return rows;
+}
+
+const MONTHS: Record<string, number> = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+export interface FinvizQuoteFacts {
+  atrPercent: number | null;
+  articles: Array<{ headline: string; publishedAt: string }>;
+}
+
+function snapshotValue($: cheerio.CheerioAPI, label: string): string | null {
+  let value: string | null = null;
+  $(".snapshot-td-label").each((_, element) => {
+    if (value != null || $(element).text().trim() !== label) {
+      return;
+    }
+    value = $(element).closest("td").next("td").text().replace(/\s+/g, " ").trim();
+  });
+  return value;
+}
+
+function finvizNewsTimestamp(stamp: string, today: string, carriedDate: string): {
+  publishedAt: string | null;
+  dateKey: string;
+} {
+  const text = stamp.replace(/\s+/g, " ").trim();
+  let dateKey = carriedDate;
+  const dated = text.match(/([A-Za-z]{3})-(\d{2})-(\d{2})/);
+  if (dated) {
+    const month = MONTHS[dated[1]!.toLowerCase()];
+    if (month) {
+      dateKey = `${2000 + Number(dated[3])}-${String(month).padStart(2, "0")}-${dated[2]}`;
+    }
+  } else if (/today/i.test(text)) {
+    dateKey = today;
+  }
+
+  const clock = text.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+  if (!clock) {
+    return { publishedAt: null, dateKey };
+  }
+  let hour = Number(clock[1]) % 12;
+  if (clock[3]!.toUpperCase() === "PM") {
+    hour += 12;
+  }
+  const published = easternWallTimeToUtc(dateKey, hour, Number(clock[2]));
+  return { publishedAt: published.toISOString(), dateKey };
+}
+
+/** ATR(14) as a percent of price, plus the quote page's real headlines. */
+export function parseFinvizQuoteFacts(html: string, now = new Date()): FinvizQuoteFacts {
+  const $ = cheerio.load(html);
+  const price = parseNumber(snapshotValue($, "Price"));
+  const atr = parseNumber(snapshotValue($, "ATR (14)"));
+  const atrPercent = price != null && price > 0 && atr != null && atr > 0 ? (atr / price) * 100 : null;
+
+  const articles: FinvizQuoteFacts["articles"] = [];
+  const today = getEasternDateKey(now);
+  let carriedDate = today;
+  $("table.news-table tr").each((_, row) => {
+    if (articles.length >= 5) {
+      return;
+    }
+    const headline = $(row).find("a.tab-link-news").first().text().replace(/\s+/g, " ").trim();
+    if (!headline) {
+      return;
+    }
+    const stamp = $(row).find("td").first().text();
+    const parsed = finvizNewsTimestamp(stamp, today, carriedDate);
+    carriedDate = parsed.dateKey;
+    if (!parsed.publishedAt) {
+      return;
+    }
+    articles.push({ headline, publishedAt: parsed.publishedAt });
+  });
+
+  return { atrPercent, articles };
+}
+
+export async function fetchFinvizQuoteFacts(symbol: string): Promise<FinvizQuoteFacts | null> {
+  try {
+    const html = await fetchText(
+      `https://finviz.com/quote.ashx?t=${encodeURIComponent(symbol)}`,
+      undefined,
+      4_000,
+    );
+    return parseFinvizQuoteFacts(html);
+  } catch (error) {
+    logger.warn("Finviz quote facts failed", { symbol, error: String(error) });
+    return null;
+  }
+}
+
+export async function fetchFinvizScreenerLists(): Promise<{
+  leaders: MoverStock[];
+  laggards: MoverStock[];
+  mostActive: MoverStock[];
+  warnings: string[];
+}> {
+  const warnings: string[] = [];
+  const lists: Record<keyof typeof SCREENER_SIGNALS, MoverStock[]> = {
+    leaders: [],
+    laggards: [],
+    mostActive: [],
+  };
+
+  await Promise.all(
+    (Object.entries(SCREENER_SIGNALS) as Array<[keyof typeof SCREENER_SIGNALS, string]>).map(
+      async ([key, signal]) => {
+        try {
+          const html = await fetchText(
+            `https://finviz.com/screener.ashx?v=111&s=${signal}`,
+            undefined,
+            8_000,
+          );
+          lists[key] = parseFinvizScreenerHtml(html);
+        } catch (error) {
+          warnings.push(
+            `Finviz screener ${signal} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      },
+    ),
+  );
+
+  return { ...lists, warnings };
 }
 
 export async function safeFetchFinvizHomepage(): Promise<{

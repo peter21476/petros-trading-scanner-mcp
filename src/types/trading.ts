@@ -76,14 +76,15 @@ export interface PortfolioAccountContext {
 }
 
 export interface TradeCandidateScores {
-  momentumScore: number;
-  relativeStrengthScore: number;
-  volumeScore: number;
-  catalystScore: number;
-  trendScore: number;
-  riskRewardScore: number;
-  liquidityScore: number;
-  marketAlignmentScore: number;
+  momentumScore: number | null;
+  relativeStrengthScore: number | null;
+  volumeScore: number | null;
+  catalystScore: number | null;
+  trendScore: number | null;
+  /** Null when reward-to-risk is the fixed 1.5/2.5/4 multiple rather than a measured input. */
+  riskRewardScore: number | null;
+  liquidityScore: number | null;
+  marketAlignmentScore: number | null;
 }
 
 export interface BestTradeCandidate {
@@ -101,6 +102,8 @@ export interface BestTradeCandidate {
   riskReward: RiskRewardMetrics;
   scores: TradeCandidateScores;
   catalysts: string[];
+  /** True when the earnings calendar has this symbol within 3 trading days. */
+  earningsWithin3Days?: boolean;
   risks: string[];
   whyThisTrade: string;
   invalidationConditions: string[];

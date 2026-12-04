@@ -6,6 +6,8 @@ export interface QuotePoint {
   last: number | null;
   change: number | null;
   changePercent: number | null;
+  /** Set when a flat print disagrees with the other indexes. The value is kept. */
+  stale?: boolean;
 }
 
 export interface FuturesQuote extends QuotePoint {
@@ -39,6 +41,8 @@ export interface MoverStock {
 export interface PremarketMoversResponse {
   timestamp: string;
   source: string;
+  /** Which mover path ran: premarket sources, or the regular-session screener. */
+  sessionLabel?: "premarket" | "regular";
   warnings?: string[];
   leaders: MoverStock[];
   laggards: MoverStock[];

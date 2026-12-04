@@ -99,6 +99,47 @@ export function isNyseHoliday(date: Date): boolean {
   return NYSE_HOLIDAYS.has(getEasternDateKey(date));
 }
 
+function addCalendarDays(dateKey: string, days: number): string {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  const utc = new Date(Date.UTC(year!, (month ?? 1) - 1, (day ?? 1) + days));
+  return utc.toISOString().slice(0, 10);
+}
+
+function isTradingDateKey(dateKey: string): boolean {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  const weekday = new Date(Date.UTC(year!, (month ?? 1) - 1, day ?? 1)).getUTCDay();
+  if (weekday === 0 || weekday === 6) {
+    return false;
+  }
+  return !NYSE_HOLIDAYS.has(dateKey);
+}
+
+/**
+ * Trading sessions from today (America/New_York) until dateKey.
+ * 0 means the date is today. Past dates return null.
+ */
+export function tradingDaysUntil(dateKey: string, now = new Date()): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+    return null;
+  }
+  const today = getEasternDateKey(now);
+  if (dateKey < today) {
+    return null;
+  }
+  let days = 0;
+  let cursor = today;
+  while (cursor < dateKey) {
+    cursor = addCalendarDays(cursor, 1);
+    if (isTradingDateKey(cursor)) {
+      days += 1;
+    }
+    if (days > 20) {
+      break;
+    }
+  }
+  return days;
+}
+
 export function detectMarketSession(now = new Date()): MarketSession {
   const et = easternParts(now);
 

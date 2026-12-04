@@ -1,20 +1,33 @@
 import { CACHE_TTL } from "./cache.js";
-import { safeFetchFinvizHomepage } from "./finviz.js";
+import { fetchFinvizQuoteFacts, safeFetchFinvizHomepage } from "./finviz.js";
+import { getEarningsCalendar } from "./marketData.js";
 import { portfolioFromAccountContext } from "./portfolio.js";
 import { buildPortfolioRotationPlan } from "./portfolioRotation.js";
+import {
+  catalystFromArticles,
+  chasePenalty,
+  DEFENSIVE_SYMBOLS,
+  earningsRiskText,
+  extendedMovePercent,
+  extendedMoveRisk,
+  guardSuggestedAction,
+  isWeakMarket,
+  weakMarketRisk,
+  atrPercent,
+} from "./candidateScoring.js";
 import {
   buildTradeSetup,
   classifyActionWindow,
   classifyMarketCondition,
   classifySetupType,
+  stopsFromVolatility,
   type MarketAnalysisBundle,
   type SymbolAnalysisInput,
 } from "./tradeAnalysis.js";
+import { getTickerNews } from "./tickerNews.js";
+import { fetchYahooDailyBars } from "./yahooChart.js";
 import { loadTradingContext } from "./tradingContext.js";
-import {
-  isLeveragedEtf,
-  isSemiconductorSymbol,
-} from "./scoring.js";
+import { isLeveragedEtf } from "./scoring.js";
 import {
   SEMICONDUCTOR_SYMBOLS,
   type SnapshotStock,
@@ -32,19 +45,20 @@ import type {
   TradeTimeframe,
 } from "../types/trading.js";
 import { TRADING_DISCLAIMER } from "../types/trading.js";
-import { detectMarketSession } from "../utils/marketSession.js";
+import { mapWithConcurrency } from "../utils/asyncPool.js";
+import { detectMarketSession, tradingDaysUntil } from "../utils/marketSession.js";
+import { isYahooRateLimited } from "../utils/yahooRateLimit.js";
+import type { TickerNewsArticle } from "../types/marketResearch.js";
 import { prefixPriorSession, PRIOR_SESSION_SUMMARY } from "../utils/sessionQuote.js";
 import { logger } from "../utils/logger.js";
 
 const MEGA_CAP_TECH = ["AAPL", "MSFT", "GOOGL", "META", "AMZN", "NVDA"] as const;
 const INDEX_ETFS = ["QQQ", "SOXL", "TQQQ", "SPY"] as const;
-const HIGH_LIQUIDITY = new Set<string>([
-  ...MEGA_CAP_TECH,
-  ...INDEX_ETFS,
-  ...SEMICONDUCTOR_SYMBOLS,
-]);
-
 const UNIVERSE_CAP = 40;
+const NEWS_CONCURRENCY = 8;
+const NEWS_TIMEOUT_MS = 1_500;
+const NEWS_BATCH_DEADLINE_MS = 6_000;
+const ATR_TIMEOUT_MS = 2_000;
 const TIME_BUDGET_MS = 20_000;
 const QUOTE_CONCURRENCY = 8;
 const QUOTE_TIMEOUT_MS = 5_000;
@@ -89,63 +103,58 @@ function mapSetupType(setupType: SetupType, changePercent: number | null): Setup
   return setupType;
 }
 
+function roundScore(value: number): number {
+  return Number(value.toFixed(1));
+}
+
+function scoreFromVolume(volume: number | null, floorLog: number, ceilLog: number): number | null {
+  if (volume == null || volume <= 0) {
+    return null;
+  }
+  return roundScore(scaleToTen(Math.log10(volume), floorLog, ceilLog));
+}
+
 function computeSubScores(input: {
   analysis: SymbolAnalysisInput;
   market: MarketAnalysisBundle;
   setup: ReturnType<typeof buildTradeSetup>;
+  catalystScore: number;
 }): TradeCandidateScores {
   const { analysis, market, setup } = input;
-  const changePercent = analysis.signal.changePercent;
-  const finvizLists = analysis.finvizLists;
+  const changePercent =
+    analysis.signal.sessionChangePercent ??
+    analysis.signal.changePercent ??
+    analysis.signal.premarketChangePercent ??
+    null;
+  const volume = analysis.quote?.volume ?? analysis.signal.volume ?? null;
+  const unusualVolume = analysis.finvizLists.includes("unusualVolume");
+  const measuredVolume = scoreFromVolume(volume, 5, 7.7);
+  const volumeScore =
+    measuredVolume == null
+      ? null
+      : unusualVolume
+        ? roundScore(Math.min(10, measuredVolume + 1))
+        : measuredVolume;
 
-  const momentumScore = scaleToTen(changePercent ?? 0, -3, 5);
-  const relativeStrengthScore = scaleToTen(setup.relativeStrengthScore, 30, 85);
-
-  let volumeScore = 4;
-  if (finvizLists.includes("unusualVolume")) {
-    volumeScore = 9;
-  } else if (finvizLists.includes("topGainers")) {
-    volumeScore = 7;
-  }
-  if ((analysis.quote?.volume ?? 0) > 5_000_000) {
-    volumeScore = Math.max(volumeScore, 8);
-  }
-
-  let catalystScore = 3;
-  if (finvizLists.includes("majorNews")) {
-    catalystScore = 8;
-  }
-  if (analysis.signal.headline) {
-    catalystScore = Math.max(catalystScore, 6);
-  }
-  if (finvizLists.includes("topGainers") || finvizLists.includes("unusualVolume")) {
-    catalystScore = Math.max(catalystScore, 7);
-  }
-
-  const trendScore = scaleToTen(analysis.signal.score, 3, 8.5);
-  const riskRewardScore = scaleToTen(setup.riskReward.target1RR, 0.8, 3);
-  const liquidityScore = HIGH_LIQUIDITY.has(analysis.symbol) ? 9 : 5;
-
-  let marketAlignmentScore = 5;
+  let marketAlignmentScore = 4;
   if (market.marketBias.bias === "bullish" && analysis.signal.bias === "bullish") {
     marketAlignmentScore = 9;
   } else if (market.marketBias.bias === "bearish" && analysis.signal.bias === "bearish") {
     marketAlignmentScore = 3;
   } else if (market.marketBias.bias === "neutral") {
     marketAlignmentScore = 6;
-  } else {
-    marketAlignmentScore = 4;
   }
 
   return {
-    momentumScore: Number(momentumScore.toFixed(1)),
-    relativeStrengthScore: Number(relativeStrengthScore.toFixed(1)),
-    volumeScore: Number(volumeScore.toFixed(1)),
-    catalystScore: Number(catalystScore.toFixed(1)),
-    trendScore: Number(trendScore.toFixed(1)),
-    riskRewardScore: Number(riskRewardScore.toFixed(1)),
-    liquidityScore: Number(liquidityScore.toFixed(1)),
-    marketAlignmentScore: Number(marketAlignmentScore.toFixed(1)),
+    momentumScore: changePercent == null ? null : roundScore(scaleToTen(changePercent, -3, 5)),
+    relativeStrengthScore:
+      changePercent == null ? null : roundScore(scaleToTen(setup.relativeStrengthScore, 30, 85)),
+    volumeScore,
+    catalystScore: input.catalystScore,
+    trendScore: roundScore(scaleToTen(analysis.signal.score, 3, 8.5)),
+    riskRewardScore: null,
+    liquidityScore: scoreFromVolume(volume, 6, 8),
+    marketAlignmentScore,
   };
 }
 
@@ -153,17 +162,29 @@ function computeConvictionScore(
   scores: TradeCandidateScores,
   penalties: number,
 ): number {
-  const weighted =
-    scores.momentumScore * SCORE_WEIGHTS.momentum +
-    scores.relativeStrengthScore * SCORE_WEIGHTS.relativeStrength +
-    scores.volumeScore * SCORE_WEIGHTS.volume +
-    scores.catalystScore * SCORE_WEIGHTS.catalyst +
-    scores.trendScore * SCORE_WEIGHTS.trend +
-    scores.riskRewardScore * SCORE_WEIGHTS.riskReward +
-    scores.liquidityScore * SCORE_WEIGHTS.liquidity +
-    scores.marketAlignmentScore * SCORE_WEIGHTS.marketAlignment;
-
-  return clamp(Math.round(weighted * 10 - penalties), 0, 100);
+  const parts: Array<[number | null, number]> = [
+    [scores.momentumScore, SCORE_WEIGHTS.momentum],
+    [scores.relativeStrengthScore, SCORE_WEIGHTS.relativeStrength],
+    [scores.volumeScore, SCORE_WEIGHTS.volume],
+    [scores.catalystScore, SCORE_WEIGHTS.catalyst],
+    [scores.trendScore, SCORE_WEIGHTS.trend],
+    [scores.riskRewardScore, SCORE_WEIGHTS.riskReward],
+    [scores.liquidityScore, SCORE_WEIGHTS.liquidity],
+    [scores.marketAlignmentScore, SCORE_WEIGHTS.marketAlignment],
+  ];
+  let weighted = 0;
+  let weight = 0;
+  for (const [value, partWeight] of parts) {
+    if (value == null) {
+      continue;
+    }
+    weighted += value * partWeight;
+    weight += partWeight;
+  }
+  if (weight === 0) {
+    return clamp(Math.round(0 - penalties), 0, 100);
+  }
+  return clamp(Math.round((weighted / weight) * 10 - penalties), 0, 100);
 }
 
 function determineBestTradeAction(
@@ -196,16 +217,16 @@ function buildWhyThisTrade(
   convictionScore: number,
 ): string {
   const strengths: string[] = [];
-  if (scores.relativeStrengthScore >= 7) {
+  if (scores.relativeStrengthScore != null && scores.relativeStrengthScore >= 7) {
     strengths.push("relative strength");
   }
-  if (scores.momentumScore >= 7) {
+  if (scores.momentumScore != null && scores.momentumScore >= 7) {
     strengths.push("momentum");
   }
-  if (scores.volumeScore >= 7) {
+  if (scores.volumeScore != null && scores.volumeScore >= 7) {
     strengths.push("volume confirmation");
   }
-  if (scores.catalystScore >= 7) {
+  if (scores.catalystScore != null && scores.catalystScore >= 7) {
     strengths.push("catalyst support");
   }
 
@@ -242,24 +263,129 @@ function buildCandidateRisks(input: {
   return [...new Set(risks)].slice(0, 5);
 }
 
-function buildCatalystList(analysis: SymbolAnalysisInput): string[] {
-  const catalysts: string[] = [];
-  if (analysis.finvizLists.includes("unusualVolume")) {
-    catalysts.push("Unusual volume");
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(null);
+      },
+    );
+  });
+}
+
+function tickerNewsSourceAvailable(): boolean {
+  return Boolean(process.env.FINNHUB_API_KEY?.trim()) || !isYahooRateLimited();
+}
+
+async function loadCandidateNews(
+  symbols: string[],
+): Promise<Map<string, TickerNewsArticle[]>> {
+  const news = new Map<string, TickerNewsArticle[]>();
+  if (!tickerNewsSourceAvailable()) {
+    for (const symbol of symbols) {
+      news.set(symbol, []);
+    }
+    return news;
   }
-  if (analysis.finvizLists.includes("topGainers")) {
-    catalysts.push("Top gainer momentum");
+  const deadline = Date.now() + NEWS_BATCH_DEADLINE_MS;
+  await mapWithConcurrency(symbols, NEWS_CONCURRENCY, async (symbol) => {
+    if (Date.now() >= deadline) {
+      news.set(symbol, []);
+      return;
+    }
+    const result = await withTimeout(getTickerNews(symbol, 5), NEWS_TIMEOUT_MS);
+    news.set(symbol, result?.articles ?? []);
+  });
+  return news;
+}
+
+async function earningsDaysBySymbol(symbols: string[]): Promise<Map<string, number>> {
+  const days = new Map<string, number>();
+  const wanted = new Set(symbols);
+  try {
+    const calendar = await getEarningsCalendar(7);
+    for (const entry of calendar.earnings) {
+      const symbol = entry.symbol.toUpperCase();
+      if (!wanted.has(symbol)) {
+        continue;
+      }
+      const until = tradingDaysUntil(entry.date);
+      if (until == null) {
+        continue;
+      }
+      const existing = days.get(symbol);
+      if (existing == null || until < existing) {
+        days.set(symbol, until);
+      }
+    }
+  } catch (error) {
+    logger.warn("[best_trades] earnings calendar failed", { error: String(error) });
   }
-  if (analysis.finvizLists.includes("majorNews")) {
-    catalysts.push("Major news catalyst");
-  }
-  if (isSemiconductorSymbol(analysis.symbol)) {
-    catalysts.push("Semiconductor sector candidate");
-  }
-  if (MEGA_CAP_TECH.includes(analysis.symbol as (typeof MEGA_CAP_TECH)[number])) {
-    catalysts.push("Mega-cap liquidity");
-  }
-  return catalysts.slice(0, 5);
+  return days;
+}
+
+async function applyVolatilityStops(results: BestTradeCandidate[]): Promise<void> {
+  await mapWithConcurrency(results, 2, async (result) => {
+    let percent: number | null = null;
+    if (!isYahooRateLimited()) {
+      const chart = await withTimeout(fetchYahooDailyBars(result.symbol, "3mo"), ATR_TIMEOUT_MS);
+      percent = chart ? atrPercent(chart.bars) : null;
+    }
+
+    const facts =
+      percent == null || result.catalysts.length === 0
+        ? await withTimeout(fetchFinvizQuoteFacts(result.symbol), ATR_TIMEOUT_MS)
+        : null;
+    if (percent == null && facts?.atrPercent != null) {
+      percent = facts.atrPercent;
+    }
+    if (result.catalysts.length === 0 && facts && facts.articles.length > 0) {
+      const news = catalystFromArticles(facts.articles);
+      const previous = result.scores.catalystScore ?? 2;
+      result.catalysts = news.catalysts;
+      result.scores = { ...result.scores, catalystScore: news.catalystScore };
+      const bump = Math.round((news.catalystScore - previous) * SCORE_WEIGHTS.catalyst * 10);
+      result.convictionScore = clamp(result.convictionScore + bump, 0, 100);
+      result.whyThisTrade = buildWhyThisTrade(
+        result.symbol,
+        result.scores,
+        result.setupType,
+        result.convictionScore,
+      );
+      const extended = result.risks.some((risk) => risk.startsWith("Extended move:"));
+      const weak = result.risks.some((risk) => risk.startsWith("Weak market:"));
+      if (
+        result.suggestedAction === "buy_watch" ||
+        result.suggestedAction === "wait_for_trigger" ||
+        result.suggestedAction === "avoid"
+      ) {
+        result.suggestedAction = guardSuggestedAction({
+          action: determineBestTradeAction(result.convictionScore, result.setupType, false),
+          extended,
+          weakMarket: weak,
+          defensive: DEFENSIVE_SYMBOLS.has(result.symbol),
+        });
+      }
+    }
+
+    if (percent == null || !Number.isFinite(percent)) {
+      return;
+    }
+    const levels = stopsFromVolatility({
+      entryLow: result.entryZone.low,
+      entryHigh: result.entryZone.high,
+      atrPercent: percent,
+    });
+    result.stopLoss = levels.stopLoss;
+    result.profitTargets = levels.profitTargets;
+    result.riskReward = levels.riskReward;
+  });
 }
 
 /**
@@ -376,6 +502,8 @@ function scoreCandidate(input: {
   riskTolerance: RiskTolerance;
   timeframe: TradeTimeframe;
   heldSymbols: Set<string>;
+  articles: TickerNewsArticle[];
+  earningsTradingDays: number | null;
 }): BestTradeCandidate | null {
   const setup = buildTradeSetup({
     symbolAnalysis: input.analysis,
@@ -390,10 +518,12 @@ function scoreCandidate(input: {
     return null;
   }
 
+  const news = catalystFromArticles(input.articles);
   const scores = computeSubScores({
     analysis: input.analysis,
     market: input.market,
     setup,
+    catalystScore: news.catalystScore,
   });
 
   let penalties = 0;
@@ -404,6 +534,7 @@ function scoreCandidate(input: {
   }
   if (
     isLeveragedEtf(input.analysis.symbol) &&
+    scores.momentumScore != null &&
     scores.momentumScore < 7
   ) {
     penalties += 15;
@@ -417,6 +548,22 @@ function scoreCandidate(input: {
   if (symbolIsPriorSession) {
     convictionScore = Math.min(convictionScore, 50);
   }
+
+  const earningsDays = input.earningsTradingDays;
+  const earningsSoon = earningsDays != null && earningsDays <= 2;
+  if (earningsSoon) {
+    convictionScore = clamp(convictionScore - 10, 0, 100);
+  }
+
+  const extended = extendedMovePercent({
+    premarketChangePercent: input.analysis.signal.premarketChangePercent ?? null,
+    sessionChangePercent:
+      input.analysis.signal.sessionChangePercent ?? input.analysis.signal.changePercent ?? null,
+  });
+  if (extended != null) {
+    convictionScore = clamp(convictionScore - chasePenalty(extended), 0, 100);
+  }
+
   const changePercent = input.analysis.signal.changePercent ?? null;
   const rawSetup = classifySetupType({
     symbol: input.analysis.symbol,
@@ -427,6 +574,31 @@ function scoreCandidate(input: {
   });
   const setupType = mapSetupType(rawSetup, changePercent);
   const isHeld = input.heldSymbols.has(input.analysis.symbol);
+  const weak = isWeakMarket(input.market.nasdaqFuturesChange, input.marketCondition);
+  const defensive = DEFENSIVE_SYMBOLS.has(input.analysis.symbol);
+  const suggestedAction = guardSuggestedAction({
+    action: determineBestTradeAction(convictionScore, setupType, isHeld),
+    extended: extended != null,
+    weakMarket: weak,
+    defensive,
+  });
+
+  const priorityRisks: string[] = [];
+  if (extended != null) {
+    priorityRisks.push(extendedMoveRisk(extended));
+  }
+  if (weak && !defensive) {
+    const text = weakMarketRisk({
+      nasdaqFuturesChange: input.market.nasdaqFuturesChange,
+      marketCondition: input.marketCondition,
+    });
+    if (text) {
+      priorityRisks.push(text);
+    }
+  }
+  if (earningsSoon && earningsDays != null) {
+    priorityRisks.push(earningsRiskText(earningsDays));
+  }
 
   return {
     rank: 0,
@@ -436,14 +608,16 @@ function scoreCandidate(input: {
     bias: setup.bias,
     setupType,
     convictionScore,
-    suggestedAction: determineBestTradeAction(convictionScore, setupType, isHeld),
+    suggestedAction,
     entryZone: setup.entryZone,
     stopLoss: setup.stopLoss,
     profitTargets: setup.profitTargets,
     riskReward: setup.riskReward,
     scores,
-    catalysts: buildCatalystList(input.analysis),
+    catalysts: news.catalysts,
+    earningsWithin3Days: earningsDays != null && earningsDays <= 3,
     risks: [
+      ...priorityRisks,
       ...(symbolIsPriorSession
         ? [
             PRIOR_SESSION_SUMMARY,
@@ -626,6 +800,19 @@ export async function getBestTradesToday(input: {
       portfolio?.equityPositions.map((position) => position.symbol.toUpperCase()) ?? [],
     );
 
+    stage = "candidate_news";
+    const newsStarted = Date.now();
+    const newsSymbols = [...symbolAnalyses.keys()].sort((left, right) => {
+      const leftMove = Math.abs(symbolAnalyses.get(left)?.signal.changePercent ?? 0);
+      const rightMove = Math.abs(symbolAnalyses.get(right)?.signal.changePercent ?? 0);
+      return rightMove - leftMove;
+    });
+    const [newsBySymbol, earningsDays] = await Promise.all([
+      loadCandidateNews(newsSymbols),
+      earningsDaysBySymbol(newsSymbols),
+    ]);
+    stageDurations.push({ stage: "candidate_news", durationMs: Date.now() - newsStarted });
+
     stage = "scoring";
     const scoringStarted = Date.now();
     const scored: BestTradeCandidate[] = [];
@@ -641,6 +828,8 @@ export async function getBestTradesToday(input: {
         riskTolerance,
         timeframe,
         heldSymbols,
+        articles: newsBySymbol.get(symbol) ?? [],
+        earningsTradingDays: earningsDays.get(symbol) ?? null,
       });
       if (candidate) {
         scored.push(candidate);
@@ -660,6 +849,11 @@ export async function getBestTradesToday(input: {
       ...item,
       rank: index + 1,
     }));
+
+    stage = "volatility";
+    const volatilityStarted = Date.now();
+    await applyVolatilityStops(results);
+    stageDurations.push({ stage: "volatility", durationMs: Date.now() - volatilityStarted });
 
     const portfolioRotationPlan =
       portfolio != null

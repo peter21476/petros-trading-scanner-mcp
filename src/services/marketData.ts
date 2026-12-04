@@ -13,7 +13,13 @@ import {
   countBySourceQuality,
 } from "../utils/quoteConfidence.js";
 import { CACHE_TTL, getCached } from "./cache.js";
-import { fetchFinvizEarnings, fetchFinvizHomepage, safeFetchFinvizHomepage } from "./finviz.js";
+import {
+  fetchFinvizEarnings,
+  fetchFinvizHomepage,
+  fetchFinvizScreenerLists,
+  safeFetchFinvizHomepage,
+} from "./finviz.js";
+import { flagStaleFutures } from "../utils/futuresStale.js";
 import {
   applyPremarketFilters,
   fetchMarketWatchPremarket,
@@ -187,7 +193,7 @@ function hasAnyFuturesData(futures: FuturesResponse["futures"]): boolean {
 }
 
 export async function getFutures(): Promise<FuturesResponse> {
-  return getCached("tool:futures", CACHE_TTL.MARKET_DATA_MS, async () => {
+  return getCached("tool:futures:v2", CACHE_TTL.MARKET_DATA_MS, async () => {
     const warnings: string[] = [];
     let source = "Finviz";
     let futures = emptyFutures();
@@ -213,6 +219,8 @@ export async function getFutures(): Promise<FuturesResponse> {
       warnings.push("Quotes may be delayed; verify before trading decisions");
     }
 
+    warnings.push(...flagStaleFutures(futures));
+
     return {
       timestamp: new Date().toISOString(),
       source,
@@ -231,6 +239,7 @@ function premarketFromSections(
   limit: number,
   source: string,
   warnings: string[],
+  sessionLabel: "premarket" | "regular",
 ): PremarketMoversResponse | null {
   if (!premarketSourceIsValid(sections)) {
     return null;
@@ -238,7 +247,7 @@ function premarketFromSections(
   const filtered = applyPremarketFilters(sections, limit);
   if (filtered.dropped > 0) {
     warnings.push(
-      `Dropped ${filtered.dropped} premarket rows that failed price, volume, or extreme-move checks.`,
+      `Dropped ${filtered.dropped} ${sessionLabel} rows that failed price, volume, or extreme-move checks.`,
     );
   }
   if (
@@ -251,6 +260,7 @@ function premarketFromSections(
   return {
     timestamp: new Date().toISOString(),
     source,
+    sessionLabel,
     warnings,
     leaders: filtered.leaders,
     laggards: filtered.laggards,
@@ -258,53 +268,99 @@ function premarketFromSections(
   };
 }
 
+function emptyMovers(
+  source: string,
+  warnings: string[],
+  sessionLabel: "premarket" | "regular",
+): PremarketMoversResponse {
+  return {
+    timestamp: new Date().toISOString(),
+    source,
+    sessionLabel,
+    warnings,
+    leaders: [],
+    laggards: [],
+    mostActive: [],
+  };
+}
+
+async function regularSessionMovers(limit: number): Promise<PremarketMoversResponse> {
+  const screener = await fetchFinvizScreenerLists();
+  const warnings = [...screener.warnings];
+  const fromScreener = premarketFromSections(
+    screener,
+    limit,
+    "Finviz screener",
+    warnings,
+    "regular",
+  );
+  if (fromScreener) {
+    return fromScreener;
+  }
+  warnings.push(
+    "Regular-session movers unavailable from the Finviz screener. Returning empty lists instead of unreliable data.",
+  );
+  return emptyMovers("unavailable", warnings, "regular");
+}
+
+async function premarketSessionMovers(limit: number): Promise<PremarketMoversResponse> {
+  const warnings: string[] = [];
+  const marketWatch = await fetchMarketWatchPremarket(limit);
+
+  if (marketWatch.warning) {
+    warnings.push(marketWatch.warning);
+  }
+
+  const fromMarketWatch = premarketFromSections(
+    marketWatch,
+    limit,
+    "MarketWatch",
+    warnings,
+    "premarket",
+  );
+  if (fromMarketWatch) {
+    return fromMarketWatch;
+  }
+
+  warnings.push(
+    "MarketWatch premarket data failed validation (identical lists, missing prices, or fewer than 5 rows per section).",
+  );
+
+  const finviz = await safeFetchFinvizHomepage();
+  if (finviz.warning) {
+    warnings.push(finviz.warning);
+  }
+
+  const fallback = finvizMoversToPremarket(
+    (finviz.data?.topGainers ?? []).map(snapshotToMover),
+    (finviz.data?.topLosers ?? []).map(snapshotToMover),
+    (finviz.data?.unusualVolume ?? []).map(snapshotToMover),
+    limit,
+  );
+  const fromFinviz = premarketFromSections(
+    fallback,
+    limit,
+    "Finviz (fallback)",
+    warnings,
+    "premarket",
+  );
+  if (fromFinviz) {
+    warnings.push("Using Finviz top movers/unusual volume as fallback.");
+    return fromFinviz;
+  }
+
+  warnings.push(
+    "Premarket movers unavailable from MarketWatch and Finviz. Returning empty lists instead of unreliable data.",
+  );
+  return emptyMovers("unavailable", warnings, "premarket");
+}
+
 export async function getPremarketMovers(limit = 20): Promise<PremarketMoversResponse> {
-  return getCached(`tool:premarket:v2:${limit}`, CACHE_TTL.MARKET_DATA_MS, async () => {
-    const warnings: string[] = [];
-    const marketWatch = await fetchMarketWatchPremarket(limit);
-
-    if (marketWatch.warning) {
-      warnings.push(marketWatch.warning);
-    }
-
-    const fromMarketWatch = premarketFromSections(marketWatch, limit, "MarketWatch", warnings);
-    if (fromMarketWatch) {
-      return fromMarketWatch;
-    }
-
-    warnings.push(
-      "MarketWatch premarket data failed validation (identical lists, missing prices, or fewer than 5 rows per section).",
-    );
-
-    const finviz = await safeFetchFinvizHomepage();
-    if (finviz.warning) {
-      warnings.push(finviz.warning);
-    }
-
-    const fallback = finvizMoversToPremarket(
-      (finviz.data?.topGainers ?? []).map(snapshotToMover),
-      (finviz.data?.topLosers ?? []).map(snapshotToMover),
-      (finviz.data?.unusualVolume ?? []).map(snapshotToMover),
-      limit,
-    );
-    const fromFinviz = premarketFromSections(fallback, limit, "Finviz (fallback)", warnings);
-    if (fromFinviz) {
-      warnings.push("Using Finviz top movers/unusual volume as fallback.");
-      return fromFinviz;
-    }
-
-    warnings.push(
-      "Premarket movers unavailable from MarketWatch and Finviz. Returning empty lists instead of unreliable data.",
-    );
-    return {
-      timestamp: new Date().toISOString(),
-      source: "unavailable",
-      warnings,
-      leaders: [],
-      laggards: [],
-      mostActive: [],
-    };
-  });
+  const session = detectMarketSession();
+  const sessionLabel = session === "premarket" ? "premarket" : "regular";
+  return getCached(`tool:premarket:v3:${sessionLabel}:${limit}`, CACHE_TTL.MARKET_DATA_MS, () =>
+    sessionLabel === "premarket" ? premarketSessionMovers(limit) : regularSessionMovers(limit),
+  );
 }
 
 export async function getMarketBreadth(): Promise<MarketBreadthResponse> {

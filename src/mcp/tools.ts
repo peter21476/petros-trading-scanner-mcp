@@ -88,7 +88,7 @@ export function registerTools(server: McpServer): void {
     "get_futures",
     {
       description:
-        "Return current futures for Nasdaq 100, S&P 500, Dow, Russell 2000, crude oil, gold, and Bitcoin when available. Read-only market research data.",
+        "Return current futures for Nasdaq 100, S&P 500, Dow, Russell 2000, crude oil, gold, and Bitcoin when available. A flat print is kept and marked stale when the other indexes moved. Read-only market research data.",
       inputSchema: {},
     },
     async () => {
@@ -104,7 +104,7 @@ export function registerTools(server: McpServer): void {
     "get_premarket_movers",
     {
       description:
-        "Return premarket leaders, laggards, and most active stocks. Uses MarketWatch when available, Finviz fallback otherwise.",
+        "Return leaders, laggards, and most active stocks. Premarket uses MarketWatch with a Finviz fallback. The regular session uses Finviz screener signal lists. sessionLabel and source say which path ran.",
       inputSchema: {
         limit: premarketMoversInputSchema.shape.limit,
       },
