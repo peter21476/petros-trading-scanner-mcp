@@ -944,6 +944,16 @@ export async function fetchQuotes(
           );
         }
       }
+      const current = resolved.get(symbol);
+      const listVolume = finvizQuotes.get(symbol)?.volume ?? null;
+      if (
+        current &&
+        (current.volume == null || current.volume <= 0) &&
+        listVolume != null &&
+        listVolume > 0
+      ) {
+        current.volume = listVolume;
+      }
     }
 
     const unresolved = unique.filter((symbol) => {

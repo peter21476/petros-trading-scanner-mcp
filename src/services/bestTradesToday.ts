@@ -9,9 +9,9 @@ import { portfolioFromAccountContext } from "./portfolio.js";
 import { buildPortfolioRotationPlan } from "./portfolioRotation.js";
 import {
   applyGapDiscipline,
+  assessVolumeScore,
   catalystFromArticles,
   DEFENSIVE_SYMBOLS,
-  earlySessionVolumeNote,
   earningsRiskText,
   extendedMoveRisk,
   guardSuggestedAction,
@@ -19,14 +19,17 @@ import {
   isWeakMarket,
   liquidityScoreFromAverage,
   momentumScoreFromMoves,
-  volumeScoreTimeAdjusted,
   weakMarketRisk,
 } from "./candidateScoring.js";
 import {
   alternateBaseline,
   baselineFromPrint,
+  chooseListingBaseline,
   INCONSISTENT_PRICE_RISK,
+  listedWithinDays,
+  rememberTrustedBaseline,
   reviewDisplayedChange,
+  trustedBaseline,
 } from "./quoteBaseline.js";
 import {
   buildTradeSetup,
@@ -127,6 +130,47 @@ function roundScore(value: number): number {
   return Number(value.toFixed(1));
 }
 
+function listingCloseCandidates(input: {
+  quote: SymbolAnalysisInput["quote"];
+  livePrice: number | null;
+  displayedChange: number | null;
+  prior: ReturnType<typeof trustedBaseline>;
+}): Array<{ source: string | null; price: number | null; previousClose: number | null; changePercent: number | null }> {
+  const candidates: Array<{
+    source: string | null;
+    price: number | null;
+    previousClose: number | null;
+    changePercent: number | null;
+  }> = [];
+  const quote = input.quote;
+  if (quote?.previousClose != null) {
+    candidates.push({
+      source: quote.source ?? "quote",
+      price: input.livePrice,
+      previousClose: quote.previousClose,
+      changePercent: quote.changePercent ?? input.displayedChange,
+    });
+  } else {
+    const derived = baselineFromPrint({
+      source: quote?.source ?? null,
+      price: input.livePrice,
+      changePercent: input.displayedChange,
+      previousClose: quote?.previousClose ?? null,
+    });
+    if (derived.previousClose != null) {
+      candidates.push(derived);
+    }
+  }
+  const alternate = alternateBaseline(quote);
+  if (alternate?.previousClose != null) {
+    candidates.push(alternate);
+  }
+  if (input.prior?.previousClose != null) {
+    candidates.push(input.prior);
+  }
+  return candidates;
+}
+
 function sessionMoveForScore(analysis: SymbolAnalysisInput): number | null {
   if (analysis.signal.usingPriorSession) {
     return analysis.signal.sessionChangePercent ?? analysis.signal.changePercent ?? null;
@@ -145,24 +189,31 @@ function computeSubScores(input: {
   setup: ReturnType<typeof buildTradeSetup>;
   catalystScore: number;
   facts?: FinvizQuoteFacts | null;
-}): TradeCandidateScores {
+  /** When set, this change replaces the quote percent, including a null. */
+  sessionMove?: number | null;
+  sessionMoveProvided?: boolean;
+}): { scores: TradeCandidateScores; volumeScoreNote: string | null } {
   const { analysis, market, setup } = input;
-  const changePercent = sessionMoveForScore(analysis);
-  const printVolume = analysis.quote?.volume ?? analysis.signal.volume ?? null;
+  const changePercent = input.sessionMoveProvided
+    ? (input.sessionMove ?? null)
+    : sessionMoveForScore(analysis);
+  const quoteVolume = analysis.quote?.volume ?? analysis.signal.volume ?? null;
+  const printVolume =
+    quoteVolume != null && quoteVolume > 0 ? quoteVolume : (input.facts?.volume ?? null);
   const averageVolume = input.facts?.averageVolume ?? null;
   const unusualVolume = analysis.finvizLists.includes("unusualVolume");
-  const measuredVolume = volumeScoreTimeAdjusted({
+  const measuredVolume = assessVolumeScore({
     printVolume,
     averageVolume,
     easternMinutes: getEasternClock(new Date()).minutes,
     session: detectMarketSession(),
   });
   const volumeScore =
-    measuredVolume == null
+    measuredVolume.score == null
       ? null
       : unusualVolume
-        ? roundScore(Math.min(10, measuredVolume + 1))
-        : measuredVolume;
+        ? roundScore(Math.min(10, measuredVolume.score + 1))
+        : measuredVolume.score;
 
   let marketAlignmentScore = 4;
   if (market.marketBias.bias === "bullish" && analysis.signal.bias === "bullish") {
@@ -174,23 +225,26 @@ function computeSubScores(input: {
   }
 
   return {
-    momentumScore: momentumScoreFromMoves({
-      sessionMove: changePercent,
-      atrPct: input.facts?.atrPercent,
-      fiveDayReturn: input.facts?.fiveDayReturn,
-      twentyDayReturn: input.facts?.twentyDayReturn,
-    }),
-    relativeStrengthScore:
-      changePercent == null ? null : roundScore(scaleToTen(setup.relativeStrengthScore, 30, 85)),
-    volumeScore,
-    catalystScore: input.catalystScore,
-    trendScore: roundScore(scaleToTen(analysis.signal.score, 3, 8.5)),
-    riskRewardScore: null,
-    liquidityScore: liquidityScoreFromAverage({
-      averageVolume,
-      price: analysis.signal.price ?? analysis.quote?.price ?? null,
-    }),
-    marketAlignmentScore,
+    scores: {
+      momentumScore: momentumScoreFromMoves({
+        sessionMove: changePercent,
+        atrPct: input.facts?.atrPercent,
+        fiveDayReturn: input.facts?.fiveDayReturn,
+        twentyDayReturn: input.facts?.twentyDayReturn,
+      }),
+      relativeStrengthScore:
+        changePercent == null ? null : roundScore(scaleToTen(setup.relativeStrengthScore, 30, 85)),
+      volumeScore,
+      catalystScore: input.catalystScore,
+      trendScore: roundScore(scaleToTen(analysis.signal.score, 3, 8.5)),
+      riskRewardScore: null,
+      liquidityScore: liquidityScoreFromAverage({
+        averageVolume,
+        price: analysis.signal.price ?? analysis.quote?.price ?? null,
+      }),
+      marketAlignmentScore,
+    },
+    volumeScoreNote: measuredVolume.note,
   };
 }
 
@@ -647,13 +701,49 @@ function scoreCandidate(input: {
     symbol: input.analysis.symbol,
     companyName: input.analysis.quote?.shortName ?? null,
   });
-  const scores = computeSubScores({
+  const rawChange = sessionMoveForScore(input.analysis);
+  const recentListing = listedWithinDays(input.facts?.ipoDate, new Date(), 30);
+  const priorBaseline = input.auditBaseline ? trustedBaseline(input.analysis.symbol) : null;
+  let listingApplied = false;
+  let resolvedChange = rawChange;
+  if (input.auditBaseline && recentListing) {
+    const quote = input.analysis.quote;
+    const candidates = listingCloseCandidates({
+      quote,
+      livePrice: setup.currentPrice,
+      displayedChange: rawChange,
+      prior: priorBaseline,
+    });
+    const chosen = chooseListingBaseline({
+      symbol: input.analysis.symbol,
+      livePrice: setup.currentPrice,
+      previousCall: priorBaseline,
+      candidates,
+    });
+    if (chosen.applied) {
+      listingApplied = true;
+      resolvedChange = chosen.changePercent;
+      if (chosen.changePercent != null && chosen.previousClose != null) {
+        rememberTrustedBaseline(input.analysis.symbol, {
+          source: chosen.source,
+          price: setup.currentPrice,
+          previousClose: chosen.previousClose,
+          changePercent: chosen.changePercent,
+        });
+      }
+    }
+  }
+  const scored = computeSubScores({
     analysis: input.analysis,
     market: input.market,
     setup,
     catalystScore: news.catalystScore,
     facts: input.facts,
+    sessionMove: resolvedChange,
+    sessionMoveProvided: listingApplied,
   });
+  const scores = scored.scores;
+  const volumeScoreNote = scored.volumeScoreNote;
 
   let penalties = 0;
   if (input.marketCondition === "choppy") {
@@ -684,10 +774,13 @@ function scoreCandidate(input: {
     convictionScore = clamp(convictionScore - 10, 0, 100);
   }
 
-  const premarketChangePercent = input.analysis.signal.premarketChangePercent ?? null;
-  const sessionChangePercent =
-    input.analysis.signal.sessionChangePercent ?? input.analysis.signal.changePercent ?? null;
-  const changePercent = sessionMoveForScore(input.analysis);
+  const premarketChangePercent = listingApplied
+    ? null
+    : (input.analysis.signal.premarketChangePercent ?? null);
+  const sessionChangePercent = listingApplied
+    ? resolvedChange
+    : (input.analysis.signal.sessionChangePercent ?? input.analysis.signal.changePercent ?? null);
+  const changePercent = listingApplied ? resolvedChange : rawChange;
   const gapDown = isGapDown({
     usingPriorSession: symbolIsPriorSession,
     premarketChangePercent,
@@ -711,7 +804,7 @@ function scoreCandidate(input: {
   });
   const displayedFromPremarket =
     !symbolIsPriorSession && input.analysis.signal.premarketChangePercent != null;
-  const baselineReview = input.auditBaseline
+  const baselineReview = input.auditBaseline && !listingApplied
     ? reviewDisplayedChange({
         symbol: input.analysis.symbol,
         current: baselineFromPrint({
@@ -727,7 +820,7 @@ function scoreCandidate(input: {
         commit: true,
       })
     : null;
-  const priceSuspect = baselineReview?.suspect === true;
+  const priceSuspect = (listingApplied && resolvedChange == null) || baselineReview?.suspect === true;
   const disciplined = priceSuspect
     ? {
         convictionScore,
@@ -792,7 +885,7 @@ function scoreCandidate(input: {
     catalystSource: news.catalystSource,
     earningsWithin3Days: earningsSoon,
     ...(priceSuspect ? { dataQuality: "suspect" as const } : {}),
-    volumeScoreNote: earlySessionVolumeNote(detectMarketSession(), getEasternClock(new Date()).minutes),
+    volumeScoreNote,
     scoreInputs: {
       changePct: changePercent,
       atrPct: input.facts?.atrPercent ?? null,

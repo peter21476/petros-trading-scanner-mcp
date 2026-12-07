@@ -5,6 +5,7 @@ import {
   atrPercent,
   catalystFromArticles,
   chasePenalty,
+  assessVolumeScore,
   classifyCatalystSentiment,
   earlySessionVolumeNote,
   earningsRiskText,
@@ -19,7 +20,9 @@ import {
 import { stopsFromVolatility } from "./tradeAnalysis.js";
 import {
   baselineFromPrint,
+  chooseListingBaseline,
   clearTrustedBaselines,
+  listedWithinDays,
   reviewDisplayedChange,
 } from "./quoteBaseline.js";
 import { tradingDaysUntil } from "../utils/marketSession.js";
@@ -371,28 +374,43 @@ describe("candidate catalysts and penalties", () => {
       }),
       null,
     );
+    const early = assessVolumeScore({
+      printVolume: 2_000_000,
+      averageVolume: 12_000_000,
+      easternMinutes: 9 * 60 + 33,
+      session: "regular",
+    });
+    assert.equal(early.score, null);
+    assert.equal(early.note, "early session");
+    assert.equal(earlySessionVolumeNote("regular", 9 * 60 + 33), "early session");
+    const opened = assessVolumeScore({
+      printVolume: 2_000_000,
+      averageVolume: 12_000_000,
+      easternMinutes: 10 * 60 + 1,
+      session: "regular",
+    });
+    assert.ok(opened.score != null);
+    assert.equal(opened.note, null);
     assert.equal(
-      volumeScoreTimeAdjusted({
-        printVolume: 2_000_000,
+      assessVolumeScore({
+        printVolume: null,
         averageVolume: 12_000_000,
-        easternMinutes: 9 * 60 + 40,
+        easternMinutes: 10 * 60 + 1,
         session: "regular",
-      }),
-      null,
+      }).note,
+      "session volume unavailable",
     );
     assert.equal(
-      earlySessionVolumeNote("regular", 9 * 60 + 40),
-      "Early session: volume ratio not meaningful",
+      assessVolumeScore({
+        printVolume: 2_000_000,
+        averageVolume: null,
+        easternMinutes: 10 * 60 + 1,
+        session: "regular",
+      }).note,
+      "average volume unavailable",
     );
     assert.equal(earlySessionVolumeNote("regular", 10 * 60 + 5), null);
     assert.equal(earlySessionVolumeNote("premarket", 8 * 60 + 32), null);
-    const later = volumeScoreTimeAdjusted({
-      printVolume: 2_000_000,
-      averageVolume: 12_000_000,
-      easternMinutes: 10 * 60 + 5,
-      session: "regular",
-    });
-    assert.ok(later != null);
   });
 
   it("flags a previous close that no longer matches the last trusted baseline", () => {
@@ -479,6 +497,41 @@ describe("candidate catalysts and penalties", () => {
     assert.equal(secondSource.suspect, true);
     assert.equal(secondSource.baselines[1]?.source, "Nasdaq");
     clearTrustedBaselines();
+  });
+
+  it("uses the recent-listing close that matches the previous call", () => {
+    assert.equal(listedWithinDays("2026-11-20", new Date("2026-12-07T15:00:00Z"), 30), true);
+    assert.equal(listedWithinDays("2026-10-01", new Date("2026-12-07T15:00:00Z"), 30), false);
+    const chosen = chooseListingBaseline({
+      symbol: "ANT",
+      livePrice: 114.6,
+      previousCall: {
+        source: "premarket",
+        price: 118.75,
+        previousClose: 125.99,
+        changePercent: -5.75,
+      },
+      candidates: [
+        { source: "Finnhub", price: 114.6, previousClose: 80.42, changePercent: 42.5 },
+        { source: "premarket", price: 118.75, previousClose: 125.99, changePercent: -5.75 },
+      ],
+    });
+    assert.equal(chosen.applied, true);
+    assert.equal(chosen.previousClose, 125.99);
+    assert.ok(chosen.changePercent != null && Math.abs(chosen.changePercent - -9.04) < 0.05);
+    const ipoOnly = chooseListingBaseline({
+      symbol: "ANT",
+      livePrice: 114.6,
+      previousCall: {
+        source: "premarket",
+        price: 118.75,
+        previousClose: 125.99,
+        changePercent: -5.75,
+      },
+      candidates: [{ source: "Finnhub", price: 114.6, previousClose: 80.42, changePercent: 42.5 }],
+    });
+    assert.equal(ipoOnly.applied, true);
+    assert.equal(ipoOnly.changePercent, null);
   });
 
   it("sizes stops from each symbol's volatility inside 3–10%", () => {

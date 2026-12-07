@@ -394,10 +394,37 @@ const MONTHS: Record<string, number> = {
 export interface FinvizQuoteFacts {
   atrPercent: number | null;
   articles: Array<{ headline: string; publishedAt: string }>;
+  /** Today's share volume from the quote page. */
+  volume: number | null;
   averageVolume: number | null;
+  /** ISO date when the snapshot names an IPO, otherwise null. */
+  ipoDate: string | null;
   fiveDayReturn: number | null;
   twentyDayReturn: number | null;
   priceVsMa20: number | null;
+}
+
+function parseIpoDate(value: string | null): string | null {
+  if (!value) {
+    return null;
+  }
+  const text = value.replace(/\s+/g, " ").trim();
+  if (!text || text === "-" || text.toLowerCase() === "n/a") {
+    return null;
+  }
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) {
+    return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  }
+  const named = text.match(/^([A-Za-z]{3})\s+(\d{1,2}),?\s+(\d{4})/);
+  if (!named) {
+    return null;
+  }
+  const month = MONTHS[named[1]!.toLowerCase()];
+  if (!month) {
+    return null;
+  }
+  return `${named[3]}-${String(month).padStart(2, "0")}-${String(Number(named[2])).padStart(2, "0")}`;
 }
 
 function snapshotValue($: cheerio.CheerioAPI, label: string): string | null {
@@ -445,7 +472,9 @@ export function parseFinvizQuoteFacts(html: string, now = new Date()): FinvizQuo
   const price = parseNumber(snapshotValue($, "Price"));
   const atr = parseNumber(snapshotValue($, "ATR (14)"));
   const atrPercent = price != null && price > 0 && atr != null && atr > 0 ? (atr / price) * 100 : null;
+  const volume = parseVolume(snapshotValue($, "Volume"));
   const averageVolume = parseVolume(snapshotValue($, "Avg Volume"));
+  const ipoDate = parseIpoDate(snapshotValue($, "IPO"));
   const fiveDayReturn = parsePercent(snapshotValue($, "Perf Week"));
   const twentyDayReturn = parsePercent(snapshotValue($, "Perf Month"));
   const sma20 = parseNumber(snapshotValue($, "SMA20"));
@@ -474,7 +503,16 @@ export function parseFinvizQuoteFacts(html: string, now = new Date()): FinvizQuo
     articles.push({ headline, publishedAt: parsed.publishedAt });
   });
 
-  return { atrPercent, articles, averageVolume, fiveDayReturn, twentyDayReturn, priceVsMa20 };
+  return {
+    atrPercent,
+    articles,
+    volume,
+    averageVolume,
+    ipoDate,
+    fiveDayReturn,
+    twentyDayReturn,
+    priceVsMa20,
+  };
 }
 
 export async function fetchFinvizQuoteFacts(symbol: string): Promise<FinvizQuoteFacts | null> {

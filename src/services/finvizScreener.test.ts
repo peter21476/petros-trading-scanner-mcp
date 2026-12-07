@@ -40,7 +40,9 @@ describe("Finviz screener movers", () => {
       <table>
         <tr><td><div class="snapshot-td-label">Price</div></td><td><div class="snapshot-td-content"><b>100.00</b></div></td></tr>
         <tr><td><div class="snapshot-td-label">ATR (14)</div></td><td><div class="snapshot-td-content"><b>6.50</b></div></td></tr>
+        <tr><td><div class="snapshot-td-label">Volume</div></td><td><div class="snapshot-td-content"><b>1,250,000</b></div></td></tr>
         <tr><td><div class="snapshot-td-label">Avg Volume</div></td><td><div class="snapshot-td-content"><b>12.40M</b></div></td></tr>
+        <tr><td><div class="snapshot-td-label">IPO</div></td><td><div class="snapshot-td-content"><b>Nov 20, 2026</b></div></td></tr>
         <tr><td><div class="snapshot-td-label">Perf Week</div></td><td><div class="snapshot-td-content"><b>3.25%</b></div></td></tr>
         <tr><td><div class="snapshot-td-label">Perf Month</div></td><td><div class="snapshot-td-content"><b>-1.10%</b></div></td></tr>
         <tr><td><div class="snapshot-td-label">SMA20</div></td><td><div class="snapshot-td-content"><b>90.00</b></div></td></tr>
@@ -51,7 +53,9 @@ describe("Finviz screener movers", () => {
       </table>`;
     const facts = parseFinvizQuoteFacts(html, new Date("2026-12-04T16:00:00Z"));
     assert.equal(facts.atrPercent, 6.5);
+    assert.equal(facts.volume, 1_250_000);
     assert.equal(facts.averageVolume, 12_400_000);
+    assert.equal(facts.ipoDate, "2026-11-20");
     assert.equal(facts.fiveDayReturn, 3.25);
     assert.equal(facts.twentyDayReturn, -1.1);
     assert.equal(facts.priceVsMa20, 11.11);

@@ -123,7 +123,10 @@ export interface BestTradeCandidate {
    * previous call or with a second source. Gap-chase rules are skipped.
    */
   dataQuality?: "suspect";
-  /** Set when volumeScore is null because the regular session just opened. */
+  /**
+   * Why volumeScore is null: "early session", "session volume unavailable",
+   * or "average volume unavailable". Null when the score was computed.
+   */
   volumeScoreNote?: string | null;
   risks: string[];
   whyThisTrade: string;

@@ -20,6 +20,103 @@ export function clearTrustedBaselines(): void {
   trustedBaselines.clear();
 }
 
+export function trustedBaseline(symbol: string): ChangeBaseline | null {
+  return trustedBaselines.get(symbol.toUpperCase()) ?? null;
+}
+
+export function rememberTrustedBaseline(symbol: string, baseline: ChangeBaseline): void {
+  if (baseline.changePercent == null || baseline.previousClose == null) {
+    return;
+  }
+  trustedBaselines.set(symbol.toUpperCase(), baseline);
+}
+
+/** A listing date counts when it falls inside the last `days` calendar days. */
+export function listedWithinDays(
+  ipoDate: string | null | undefined,
+  now: Date,
+  days: number,
+): boolean {
+  if (!ipoDate) {
+    return false;
+  }
+  const listed = Date.parse(`${ipoDate}T00:00:00Z`);
+  if (!Number.isFinite(listed)) {
+    return false;
+  }
+  const ageDays = (now.getTime() - listed) / 86_400_000;
+  return ageDays >= 0 && ageDays <= days;
+}
+
+export const LISTING_AGREEMENT_POINTS = 25;
+
+/**
+ * For a recent listing, keep the previous close whose move at the live price
+ * stays within 25 points of the previous call. An IPO or offer price that
+ * implies a much larger move is rejected. No agreeing close means no change.
+ */
+export function chooseListingBaseline(input: {
+  symbol: string;
+  livePrice: number | null;
+  previousCall: ChangeBaseline | null;
+  candidates: ChangeBaseline[];
+}): {
+  applied: boolean;
+  changePercent: number | null;
+  previousClose: number | null;
+  source: string | null;
+} {
+  const logged = input.candidates.map((candidate) => ({
+    source: candidate.source,
+    price: candidate.price,
+    previousClose: candidate.previousClose,
+    changePercent: candidate.changePercent,
+    impliedChangePercent: impliedChangePercent(input.livePrice, candidate.previousClose),
+  }));
+  logger.warn("[quotes] previous close candidates", {
+    symbol: input.symbol.toUpperCase(),
+    livePrice: input.livePrice,
+    previousCall: input.previousCall,
+    candidates: logged,
+  });
+
+  const impliedValues = logged
+    .map((candidate) => candidate.impliedChangePercent)
+    .filter((value): value is number => value != null);
+  const sourcesConflict =
+    impliedValues.length >= 2 &&
+    Math.max(...impliedValues) - Math.min(...impliedValues) > LISTING_AGREEMENT_POINTS;
+  const reference = input.previousCall?.changePercent ?? null;
+  if (input.livePrice == null || reference == null) {
+    if (sourcesConflict) {
+      return { applied: true, changePercent: null, previousClose: null, source: null };
+    }
+    return { applied: false, changePercent: null, previousClose: null, source: null };
+  }
+
+  const agreeing = logged
+    .filter(
+      (candidate) =>
+        candidate.impliedChangePercent != null &&
+        Math.abs(candidate.impliedChangePercent - reference) <= LISTING_AGREEMENT_POINTS,
+    )
+    .sort(
+      (left, right) =>
+        Math.abs((left.impliedChangePercent ?? 0) - reference) -
+        Math.abs((right.impliedChangePercent ?? 0) - reference),
+    );
+  const best = agreeing[0];
+  if (!best || best.impliedChangePercent == null) {
+    return { applied: true, changePercent: null, previousClose: null, source: null };
+  }
+  return {
+    applied: true,
+    changePercent: best.impliedChangePercent,
+    previousClose: best.previousClose,
+    source: best.source,
+  };
+}
+
 export function impliedChangePercent(
   price: number | null,
   previousClose: number | null,

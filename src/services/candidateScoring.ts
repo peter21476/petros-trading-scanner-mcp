@@ -352,11 +352,13 @@ export function liquidityScoreFromAverage(input: {
  * volumeScore compares the current print with the slice of average daily
  * volume expected by this clock time. Premarket (4:00–9:30 ET) is about 8%
  * of the daily average by the open, scaled by how much of that window has
- * elapsed. The first 30 minutes of the regular session are too thin for a
- * ratio, so the score is null there. A ratio of 1 scores 5. Missing average
- * volume or print volume is null, not zero.
+ * elapsed. The regular session waits 5 minutes, then divides cumulative
+ * volume by the average volume expected for that same elapsed time.
+ * A ratio of 1 scores 5. A null score always carries a note.
  */
-export const EARLY_SESSION_VOLUME_NOTE = "Early session: volume ratio not meaningful";
+export const EARLY_SESSION_VOLUME_NOTE = "early session";
+export const SESSION_VOLUME_NOTE = "session volume unavailable";
+export const AVERAGE_VOLUME_NOTE = "average volume unavailable";
 
 export function earlySessionVolumeNote(
   session: MarketSession,
@@ -366,10 +368,36 @@ export function earlySessionVolumeNote(
     return null;
   }
   const elapsed = easternMinutes - (9 * 60 + 30);
-  if (elapsed >= 0 && elapsed < 30) {
+  if (elapsed >= 0 && elapsed < 5) {
     return EARLY_SESSION_VOLUME_NOTE;
   }
   return null;
+}
+
+export function assessVolumeScore(input: {
+  printVolume: number | null;
+  averageVolume: number | null;
+  /** Minutes since midnight in America/New_York. */
+  easternMinutes: number;
+  session: MarketSession;
+}): { score: number | null; note: string | null } {
+  if (earlySessionVolumeNote(input.session, input.easternMinutes)) {
+    return { score: null, note: EARLY_SESSION_VOLUME_NOTE };
+  }
+  const print = input.printVolume;
+  const average = input.averageVolume;
+  if (print == null || !Number.isFinite(print) || print <= 0) {
+    return { score: null, note: SESSION_VOLUME_NOTE };
+  }
+  if (average == null || !Number.isFinite(average) || average <= 0) {
+    return { score: null, note: AVERAGE_VOLUME_NOTE };
+  }
+  const fraction = expectedVolumeFraction(input.session, input.easternMinutes);
+  const ratio = print / (average * fraction);
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return { score: null, note: SESSION_VOLUME_NOTE };
+  }
+  return { score: scaleLog(ratio, -1, 1), note: null };
 }
 
 export function volumeScoreTimeAdjusted(input: {
@@ -379,27 +407,7 @@ export function volumeScoreTimeAdjusted(input: {
   easternMinutes: number;
   session: MarketSession;
 }): number | null {
-  if (earlySessionVolumeNote(input.session, input.easternMinutes)) {
-    return null;
-  }
-  const print = input.printVolume;
-  const average = input.averageVolume;
-  if (
-    print == null ||
-    average == null ||
-    !Number.isFinite(print) ||
-    !Number.isFinite(average) ||
-    print <= 0 ||
-    average <= 0
-  ) {
-    return null;
-  }
-  const fraction = expectedVolumeFraction(input.session, input.easternMinutes);
-  const ratio = print / (average * fraction);
-  if (!Number.isFinite(ratio) || ratio <= 0) {
-    return null;
-  }
-  return scaleLog(ratio, -1, 1);
+  return assessVolumeScore(input).score;
 }
 
 function expectedVolumeFraction(session: MarketSession, easternMinutes: number): number {
@@ -408,8 +416,8 @@ function expectedVolumeFraction(session: MarketSession, easternMinutes: number):
     return Math.max(0.01, (elapsed / 330) * 0.08);
   }
   if (session === "regular") {
-    const elapsed = Math.min(390, Math.max(0, easternMinutes - (9 * 60 + 30)));
-    return Math.max(0.05, elapsed / 390);
+    const elapsed = Math.min(390, Math.max(5, easternMinutes - (9 * 60 + 30)));
+    return elapsed / 390;
   }
   return 1;
 }
