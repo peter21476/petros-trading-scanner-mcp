@@ -22,6 +22,7 @@ import {
   baselineFromPrint,
   chooseListingBaseline,
   clearTrustedBaselines,
+  selectPriceBaseline,
   listedWithinDays,
   reviewDisplayedChange,
 } from "./quoteBaseline.js";
@@ -532,6 +533,32 @@ describe("candidate catalysts and penalties", () => {
     });
     assert.equal(ipoOnly.applied, true);
     assert.equal(ipoOnly.changePercent, null);
+  });
+
+  it("keeps the close that matches the prior scanner change and drops a disagreeing set", () => {
+    const agreed = selectPriceBaseline({
+      symbol: "ANT",
+      price: 119,
+      candidates: { finnhub: 83.2, nasdaq: 126 },
+      referenceChangePercent: -5.75,
+      recentListing: true,
+    });
+    assert.equal(agreed.dataQuality, "ok");
+    assert.equal(agreed.previousClose, 126);
+    assert.equal(agreed.dataQualityReason, null);
+    assert.ok(agreed.changePercent != null && Math.abs(agreed.changePercent - -5.56) < 0.1);
+
+    const disagreed = selectPriceBaseline({
+      symbol: "ANT",
+      price: 119,
+      candidates: { finnhub: 83.2, yahoo: 200 },
+      referenceChangePercent: -5.75,
+    });
+    assert.equal(disagreed.dataQuality, "suspect");
+    assert.equal(disagreed.changePercent, null);
+    assert.equal(disagreed.momentumScore, null);
+    assert.match(disagreed.dataQualityReason ?? "", /finnhub/i);
+    assert.match(disagreed.dataQualityReason ?? "", /yahoo/i);
   });
 
   it("sizes stops from each symbol's volatility inside 3–10%", () => {

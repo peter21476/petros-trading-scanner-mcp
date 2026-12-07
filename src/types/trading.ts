@@ -122,7 +122,9 @@ export interface BestTradeCandidate {
    * Set when the displayed change disagrees by more than 15 points with the
    * previous call or with a second source. Gap-chase rules are skipped.
    */
-  dataQuality?: "suspect";
+  dataQuality?: "ok" | "suspect";
+  /** Why the row is suspect, naming the sources that disagreed. */
+  dataQualityReason?: string | null;
   /**
    * Why volumeScore is null: "early session", "session volume unavailable",
    * or "average volume unavailable". Null when the score was computed.

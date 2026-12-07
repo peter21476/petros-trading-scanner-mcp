@@ -36,7 +36,7 @@ import {
   isPremarketInfoStatus,
   type PremarketQuoteBatch,
 } from "./premarketQuotes.js";
-import { baselineFromPrint, rememberAlternateBaseline } from "./quoteBaseline.js";
+import { baselineFromPrint, rememberAlternateBaseline, rememberSourceClose } from "./quoteBaseline.js";
 
 const QUOTE_RETRY_DELAY_MS = 400;
 
@@ -371,6 +371,11 @@ function mergeQuote(
     }),
   );
   rememberAlternateBaseline(merged, alternate);
+  rememberSourceClose(merged, chosen.source, chosen.previousClose);
+  rememberSourceClose(merged, other.source, other.previousClose);
+  if (usePremarket && premarketHolder?.previousClose != null) {
+    rememberSourceClose(merged, premarketHolder.source ?? "nasdaq", premarketHolder.previousClose);
+  }
   return merged;
 }
 

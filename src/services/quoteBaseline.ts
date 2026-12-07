@@ -15,6 +15,7 @@ export interface ChangeBaseline {
 
 const trustedBaselines = new Map<string, ChangeBaseline>();
 const alternateBaselines = new WeakMap<YahooQuote, ChangeBaseline>();
+const sourceCloseMemory = new WeakMap<YahooQuote, Record<string, number>>();
 
 export function clearTrustedBaselines(): void {
   trustedBaselines.clear();
@@ -50,6 +51,169 @@ export function listedWithinDays(
 
 export const LISTING_AGREEMENT_POINTS = 25;
 
+export interface PriceBaselineDecision {
+  dataQuality: "ok" | "suspect";
+  dataQualityReason: string | null;
+  changePercent: number | null;
+  previousClose: number | null;
+  source: string | null;
+  /** Null when the percent must not feed momentum. Unset when the score is computed elsewhere. */
+  momentumScore?: null;
+}
+
+interface CloseCandidate {
+  source: string;
+  previousClose: number;
+  impliedChangePercent: number;
+}
+
+function sourceKey(source: string): string {
+  const text = source.trim().toLowerCase();
+  if (text.includes("finnhub")) return "finnhub";
+  if (text.includes("nasdaq") || text === "premarket") return "nasdaq";
+  if (text.includes("yahoo")) return "yahoo";
+  if (text.includes("finviz")) return "finviz";
+  if (text.includes("previous")) return "previous-call";
+  return text.split(/\s+/)[0] || "unknown";
+}
+
+/**
+ * A recent listing must not use an IPO or offer price. That close implies a
+ * move beyond 25% and does not agree with any other source.
+ */
+function isOfferPrice(implied: number, others: number[]): boolean {
+  if (Math.abs(implied) <= LISTING_AGREEMENT_POINTS) {
+    return false;
+  }
+  return others.every((other) => Math.abs(implied - other) > LISTING_AGREEMENT_POINTS);
+}
+
+function describeCloses(rows: CloseCandidate[]): string {
+  return rows
+    .map(
+      (row) =>
+        `${row.source} ${row.impliedChangePercent >= 0 ? "+" : ""}${row.impliedChangePercent.toFixed(2)}% (close ${row.previousClose})`,
+    )
+    .join("; ");
+}
+
+/**
+ * Pick the previous close whose move at the live price is closest to the
+ * previous scanner call. A candidate set is suspect when nothing is within
+ * 25 points of that call, or, with no prior call, the implied changes spread
+ * by more than 15 points. Recent listings drop an IPO or offer price first.
+ */
+export function selectPriceBaseline(input: {
+  symbol: string;
+  price: number | null;
+  /** Previous close by source name. */
+  candidates: Record<string, number | null | undefined>;
+  referenceChangePercent: number | null;
+  recentListing?: boolean;
+}): PriceBaselineDecision {
+  const rows: CloseCandidate[] = [];
+  for (const [source, previousClose] of Object.entries(input.candidates)) {
+    if (previousClose == null || !(previousClose > 0)) {
+      continue;
+    }
+    const implied = impliedChangePercent(input.price, previousClose);
+    if (implied == null) {
+      continue;
+    }
+    rows.push({ source: sourceKey(source), previousClose, impliedChangePercent: implied });
+  }
+
+  const usable = input.recentListing
+    ? rows.filter((row) => {
+        const others = rows
+          .filter((other) => other !== row)
+          .map((other) => other.impliedChangePercent);
+        return !isOfferPrice(row.impliedChangePercent, others);
+      })
+    : rows;
+
+  const logSuspect = (reason: string): PriceBaselineDecision => {
+    logger.debug("[quotes] previous close candidates", {
+      symbol: input.symbol.toUpperCase(),
+      price: input.price,
+      candidates: Object.fromEntries(rows.map((row) => [row.source, row.previousClose])),
+      impliedChange: Object.fromEntries(rows.map((row) => [row.source, row.impliedChangePercent])),
+    });
+    return {
+      dataQuality: "suspect",
+      dataQualityReason: reason,
+      changePercent: null,
+      previousClose: null,
+      source: null,
+      momentumScore: null,
+    };
+  };
+
+  if (usable.length === 0) {
+    return logSuspect(
+      rows.length === 0
+        ? "No previous close was available"
+        : `Ignored an IPO or offer price: ${describeCloses(rows)}`,
+    );
+  }
+
+  const impliedValues = usable.map((row) => row.impliedChangePercent);
+  const spread = Math.max(...impliedValues) - Math.min(...impliedValues);
+  const reference = input.referenceChangePercent;
+
+  if (reference != null && Number.isFinite(reference)) {
+    const best = [...usable].sort(
+      (left, right) =>
+        Math.abs(left.impliedChangePercent - reference) -
+        Math.abs(right.impliedChangePercent - reference),
+    )[0]!;
+    const closeEnough =
+      Math.abs(best.impliedChangePercent - reference) <= LISTING_AGREEMENT_POINTS;
+    // One close has nothing to disagree with. Several closes are usable only
+    // when the closest one still matches the prior print.
+    if (closeEnough || usable.length === 1) {
+      return {
+        dataQuality: "ok",
+        dataQualityReason: null,
+        changePercent: best.impliedChangePercent,
+        previousClose: best.previousClose,
+        source: best.source,
+      };
+    }
+    return logSuspect(
+      `No previous close is within 25 points of the prior change ${reference}%: ${describeCloses(usable)}`,
+    );
+  }
+
+  const outlier =
+    usable.length > 1 &&
+    usable.some((row) =>
+      usable
+        .filter((other) => other !== row)
+        .every(
+          (other) =>
+            Math.abs(row.impliedChangePercent - other.impliedChangePercent) >
+            LISTING_AGREEMENT_POINTS,
+        ),
+    );
+  if (spread > CHANGE_DISAGREEMENT_POINTS || outlier) {
+    return logSuspect(`Previous closes disagree: ${describeCloses(usable)}`);
+  }
+
+  const mid = impliedValues.reduce((sum, value) => sum + value, 0) / impliedValues.length;
+  const best = [...usable].sort(
+    (left, right) =>
+      Math.abs(left.impliedChangePercent - mid) - Math.abs(right.impliedChangePercent - mid),
+  )[0]!;
+  return {
+    dataQuality: "ok",
+    dataQualityReason: null,
+    changePercent: best.impliedChangePercent,
+    previousClose: best.previousClose,
+    source: best.source,
+  };
+}
+
 /**
  * For a recent listing, keep the previous close whose move at the live price
  * stays within 25 points of the previous call. An IPO or offer price that
@@ -66,54 +230,28 @@ export function chooseListingBaseline(input: {
   previousClose: number | null;
   source: string | null;
 } {
-  const logged = input.candidates.map((candidate) => ({
-    source: candidate.source,
-    price: candidate.price,
-    previousClose: candidate.previousClose,
-    changePercent: candidate.changePercent,
-    impliedChangePercent: impliedChangePercent(input.livePrice, candidate.previousClose),
-  }));
-  logger.warn("[quotes] previous close candidates", {
-    symbol: input.symbol.toUpperCase(),
-    livePrice: input.livePrice,
-    previousCall: input.previousCall,
-    candidates: logged,
-  });
-
-  const impliedValues = logged
-    .map((candidate) => candidate.impliedChangePercent)
-    .filter((value): value is number => value != null);
-  const sourcesConflict =
-    impliedValues.length >= 2 &&
-    Math.max(...impliedValues) - Math.min(...impliedValues) > LISTING_AGREEMENT_POINTS;
-  const reference = input.previousCall?.changePercent ?? null;
-  if (input.livePrice == null || reference == null) {
-    if (sourcesConflict) {
-      return { applied: true, changePercent: null, previousClose: null, source: null };
+  const candidates: Record<string, number> = {};
+  for (const candidate of input.candidates) {
+    if (candidate.previousClose == null || candidate.previousClose <= 0) {
+      continue;
     }
-    return { applied: false, changePercent: null, previousClose: null, source: null };
+    const source = candidate.source ?? "unknown";
+    if (candidates[source] == null) {
+      candidates[source] = candidate.previousClose;
+    }
   }
-
-  const agreeing = logged
-    .filter(
-      (candidate) =>
-        candidate.impliedChangePercent != null &&
-        Math.abs(candidate.impliedChangePercent - reference) <= LISTING_AGREEMENT_POINTS,
-    )
-    .sort(
-      (left, right) =>
-        Math.abs((left.impliedChangePercent ?? 0) - reference) -
-        Math.abs((right.impliedChangePercent ?? 0) - reference),
-    );
-  const best = agreeing[0];
-  if (!best || best.impliedChangePercent == null) {
-    return { applied: true, changePercent: null, previousClose: null, source: null };
-  }
+  const decision = selectPriceBaseline({
+    symbol: input.symbol,
+    price: input.livePrice,
+    candidates,
+    referenceChangePercent: input.previousCall?.changePercent ?? null,
+    recentListing: true,
+  });
   return {
-    applied: true,
-    changePercent: best.impliedChangePercent,
-    previousClose: best.previousClose,
-    source: best.source,
+    applied: decision.dataQuality === "suspect" || decision.changePercent != null,
+    changePercent: decision.changePercent,
+    previousClose: decision.previousClose,
+    source: decision.source,
   };
 }
 
@@ -175,6 +313,30 @@ export function baselineFromPrint(input: {
     previousClose: previousClose ?? quotedClose,
     changePercent,
   };
+}
+
+export function rememberSourceClose(
+  quote: YahooQuote,
+  source: string | null | undefined,
+  previousClose: number | null | undefined,
+): void {
+  if (!source || previousClose == null || !(previousClose > 0)) {
+    return;
+  }
+  const existing = sourceCloseMemory.get(quote) ?? {};
+  if (existing[source] == null) {
+    existing[source] = previousClose;
+  }
+  sourceCloseMemory.set(quote, existing);
+}
+
+export function rememberedSourceCloses(
+  quote: YahooQuote | null | undefined,
+): Record<string, number> {
+  if (!quote) {
+    return {};
+  }
+  return sourceCloseMemory.get(quote) ?? {};
 }
 
 export function rememberAlternateBaseline(quote: YahooQuote, baseline: ChangeBaseline): void {

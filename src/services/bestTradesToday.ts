@@ -24,11 +24,12 @@ import {
 import {
   alternateBaseline,
   baselineFromPrint,
-  chooseListingBaseline,
   INCONSISTENT_PRICE_RISK,
   listedWithinDays,
+  rememberedSourceCloses,
   rememberTrustedBaseline,
   reviewDisplayedChange,
+  selectPriceBaseline,
   trustedBaseline,
 } from "./quoteBaseline.js";
 import {
@@ -128,47 +129,6 @@ function mapSetupType(setupType: SetupType, changePercent: number | null): Setup
 
 function roundScore(value: number): number {
   return Number(value.toFixed(1));
-}
-
-function listingCloseCandidates(input: {
-  quote: SymbolAnalysisInput["quote"];
-  livePrice: number | null;
-  displayedChange: number | null;
-  prior: ReturnType<typeof trustedBaseline>;
-}): Array<{ source: string | null; price: number | null; previousClose: number | null; changePercent: number | null }> {
-  const candidates: Array<{
-    source: string | null;
-    price: number | null;
-    previousClose: number | null;
-    changePercent: number | null;
-  }> = [];
-  const quote = input.quote;
-  if (quote?.previousClose != null) {
-    candidates.push({
-      source: quote.source ?? "quote",
-      price: input.livePrice,
-      previousClose: quote.previousClose,
-      changePercent: quote.changePercent ?? input.displayedChange,
-    });
-  } else {
-    const derived = baselineFromPrint({
-      source: quote?.source ?? null,
-      price: input.livePrice,
-      changePercent: input.displayedChange,
-      previousClose: quote?.previousClose ?? null,
-    });
-    if (derived.previousClose != null) {
-      candidates.push(derived);
-    }
-  }
-  const alternate = alternateBaseline(quote);
-  if (alternate?.previousClose != null) {
-    candidates.push(alternate);
-  }
-  if (input.prior?.previousClose != null) {
-    candidates.push(input.prior);
-  }
-  return candidates;
 }
 
 function sessionMoveForScore(analysis: SymbolAnalysisInput): number | null {
@@ -537,6 +497,14 @@ function applyPrefetchedFacts(
 function tightenGapResult(result: BestTradeCandidate): void {
   if (result.dataQuality === "suspect") {
     result.convictionScore = Math.min(result.convictionScore, 40);
+    result.bias = "neutral";
+    result.scores = { ...result.scores, momentumScore: null, trendScore: null };
+    if (result.scoreInputs) {
+      result.scoreInputs = { ...result.scoreInputs, changePct: null };
+    }
+    if (result.suggestedAction !== "avoid") {
+      result.suggestedAction = "wait_for_trigger";
+    }
     if (!result.risks.includes(INCONSISTENT_PRICE_RISK)) {
       result.risks.unshift(INCONSISTENT_PRICE_RISK);
     }
@@ -702,35 +670,49 @@ function scoreCandidate(input: {
     companyName: input.analysis.quote?.shortName ?? null,
   });
   const rawChange = sessionMoveForScore(input.analysis);
-  const recentListing = listedWithinDays(input.facts?.ipoDate, new Date(), 30);
   const priorBaseline = input.auditBaseline ? trustedBaseline(input.analysis.symbol) : null;
+  const recentListing =
+    listedWithinDays(input.facts?.ipoDate, new Date(), 30) ||
+    (input.facts != null && input.facts.twentyDayReturn == null);
   let listingApplied = false;
   let resolvedChange = rawChange;
-  if (input.auditBaseline && recentListing) {
+  let baselineQuality: "ok" | "suspect" | undefined;
+  let baselineReason: string | null = null;
+  if (input.auditBaseline && setup.currentPrice != null) {
     const quote = input.analysis.quote;
-    const candidates = listingCloseCandidates({
-      quote,
-      livePrice: setup.currentPrice,
-      displayedChange: rawChange,
-      prior: priorBaseline,
-    });
-    const chosen = chooseListingBaseline({
-      symbol: input.analysis.symbol,
-      livePrice: setup.currentPrice,
-      previousCall: priorBaseline,
-      candidates,
-    });
-    if (chosen.applied) {
-      listingApplied = true;
-      resolvedChange = chosen.changePercent;
-      if (chosen.changePercent != null && chosen.previousClose != null) {
-        rememberTrustedBaseline(input.analysis.symbol, {
-          source: chosen.source,
-          price: setup.currentPrice,
-          previousClose: chosen.previousClose,
-          changePercent: chosen.changePercent,
-        });
+    const closes: Record<string, number> = { ...rememberedSourceCloses(quote) };
+    const putClose = (source: string | null | undefined, close: number | null | undefined) => {
+      if (!source || close == null || !(close > 0) || closes[source] != null) {
+        return;
       }
+      closes[source] = close;
+    };
+    putClose(quote?.source, quote?.previousClose);
+    putClose(alternateBaseline(quote)?.source, alternateBaseline(quote)?.previousClose);
+    putClose(priorBaseline?.source ?? "previous-call", priorBaseline?.previousClose);
+    putClose("signal", input.analysis.signal.previousClose);
+    const premarketReference = input.analysis.signal.premarketChangePercent;
+    const referenceChange =
+      priorBaseline?.changePercent ??
+      (premarketReference != null && premarketReference !== rawChange ? premarketReference : null);
+    const chosen = selectPriceBaseline({
+      symbol: input.analysis.symbol,
+      price: setup.currentPrice,
+      candidates: closes,
+      referenceChangePercent: referenceChange,
+      recentListing,
+    });
+    listingApplied = true;
+    baselineQuality = chosen.dataQuality;
+    baselineReason = chosen.dataQualityReason;
+    resolvedChange = chosen.changePercent;
+    if (chosen.dataQuality === "ok" && chosen.changePercent != null && chosen.previousClose != null) {
+      rememberTrustedBaseline(input.analysis.symbol, {
+        source: chosen.source,
+        price: setup.currentPrice,
+        previousClose: chosen.previousClose,
+        changePercent: chosen.changePercent,
+      });
     }
   }
   const scored = computeSubScores({
@@ -744,6 +726,10 @@ function scoreCandidate(input: {
   });
   const scores = scored.scores;
   const volumeScoreNote = scored.volumeScoreNote;
+  if (baselineQuality === "suspect") {
+    scores.momentumScore = null;
+    scores.trendScore = null;
+  }
 
   let penalties = 0;
   if (input.marketCondition === "choppy") {
@@ -820,7 +806,10 @@ function scoreCandidate(input: {
         commit: true,
       })
     : null;
-  const priceSuspect = (listingApplied && resolvedChange == null) || baselineReview?.suspect === true;
+  const priceSuspect =
+    baselineQuality === "suspect" ||
+    (listingApplied && resolvedChange == null) ||
+    baselineReview?.suspect === true;
   const disciplined = priceSuspect
     ? {
         convictionScore,
@@ -841,6 +830,9 @@ function scoreCandidate(input: {
   const setupType = disciplined.setupType;
   let suggestedAction = disciplined.suggestedAction;
   if (symbolIsPriorSession && suggestedAction === "buy_watch") {
+    suggestedAction = "wait_for_trigger";
+  }
+  if (priceSuspect && suggestedAction !== "avoid") {
     suggestedAction = "wait_for_trigger";
   }
 
@@ -871,7 +863,7 @@ function scoreCandidate(input: {
     symbol: input.analysis.symbol,
     companyName: input.analysis.quote?.shortName ?? null,
     currentPrice: setup.currentPrice,
-    bias: setup.bias,
+    bias: priceSuspect ? "neutral" : setup.bias,
     setupType,
     convictionScore,
     suggestedAction,
@@ -879,12 +871,13 @@ function scoreCandidate(input: {
     stopLoss: setup.stopLoss,
     profitTargets: setup.profitTargets,
     riskReward: setup.riskReward,
-    scores,
+    scores: priceSuspect ? { ...scores, momentumScore: null, trendScore: null } : scores,
     catalysts: news.catalysts,
     catalystSentiment: news.catalystSentiment,
     catalystSource: news.catalystSource,
     earningsWithin3Days: earningsSoon,
-    ...(priceSuspect ? { dataQuality: "suspect" as const } : {}),
+    ...(baselineQuality ? { dataQuality: baselineQuality } : {}),
+    ...(priceSuspect && baselineReason ? { dataQualityReason: baselineReason } : {}),
     volumeScoreNote,
     scoreInputs: {
       changePct: changePercent,
