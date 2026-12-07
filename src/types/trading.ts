@@ -149,6 +149,9 @@ export interface BestTradesTodayResponse {
     durationMs: number;
     cacheHits?: number;
     cacheMisses?: number;
+    p50Ms?: number | null;
+    maxMs?: number | null;
+    timeouts?: number;
   }>;
   error?: string;
   failingStage?: string;

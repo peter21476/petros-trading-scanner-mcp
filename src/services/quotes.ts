@@ -496,6 +496,8 @@ export interface FetchQuotesOptions {
   skipCorroboration?: boolean;
   /** Shared premarket read. Callers that already called getPremarketQuotes pass it through. */
   premarketBatch?: PremarketQuoteBatch;
+  /** Rank from Finnhub or Finviz only. Do not call Nasdaq for the whole list. */
+  skipPremarket?: boolean;
 }
 
 async function coverPremarketSymbols(
@@ -515,6 +517,10 @@ async function coverPremarketSymbols(
       cacheMisses: 0,
       missing: batch.missing,
       durationMs: 0,
+      p50Ms: null,
+      maxMs: null,
+      timeouts: 0,
+      latencies: [],
     };
   }
   const more = await getPremarketQuotes(extras);
@@ -522,6 +528,8 @@ async function coverPremarketSymbols(
   for (const [symbol, quote] of more.quotes) {
     quotes.set(symbol, quote);
   }
+  const latencies = [...batch.latencies, ...more.latencies].sort((left, right) => left - right);
+  const mid = latencies.length === 0 ? 0 : (latencies.length - 1) / 2;
   return {
     quotes,
     requested: [...batch.requested, ...more.requested],
@@ -529,6 +537,13 @@ async function coverPremarketSymbols(
     cacheMisses: batch.cacheMisses + more.cacheMisses,
     missing: [...new Set([...batch.missing, ...more.missing])],
     durationMs: batch.durationMs + more.durationMs,
+    p50Ms:
+      latencies.length === 0
+        ? null
+        : Math.round(((latencies[Math.floor(mid)] ?? 0) + (latencies[Math.ceil(mid)] ?? 0)) / 2),
+    maxMs: latencies.length === 0 ? null : (latencies[latencies.length - 1] ?? null),
+    timeouts: batch.timeouts + more.timeouts,
+    latencies,
   };
 }
 
@@ -568,6 +583,9 @@ export async function fetchQuotes(
     durationMs: number;
     cacheHits?: number;
     cacheMisses?: number;
+    p50Ms?: number | null;
+    maxMs?: number | null;
+    timeouts?: number;
   }>;
 }> {
   const unique = [...new Set(symbols.map((symbol) => symbol.toUpperCase()))].sort();
@@ -584,6 +602,9 @@ export async function fetchQuotes(
       durationMs: number;
       cacheHits?: number;
       cacheMisses?: number;
+      p50Ms?: number | null;
+      maxMs?: number | null;
+      timeouts?: number;
     }> = [];
     const resolved = new Map<string, YahooQuote>();
     const providersAttempted = new Set<string>();
@@ -605,7 +626,7 @@ export async function fetchQuotes(
       const finnhubStarted = Date.now();
       if (options?.concurrency != null) {
         const skipped: string[] = [];
-        await mapWithConcurrency(unique, options.concurrency, async (symbol) => {
+        const finnhubWork = mapWithConcurrency(unique, options.concurrency, async (symbol) => {
           const timeoutMs = quoteTimeout(options);
           if (timeoutMs < 200) {
             skipped.push(symbol);
@@ -616,6 +637,14 @@ export async function fetchQuotes(
             finnhubBatch.set(symbol.toUpperCase(), quote);
           }
         });
+        if (options.skipPremarket) {
+          await Promise.race([
+            finnhubWork,
+            new Promise((resolve) => setTimeout(resolve, 1_200)),
+          ]);
+        } else {
+          await finnhubWork;
+        }
         if (skipped.length > 0) {
           warnings.push(
             `Skipped finnhub quotes after the time budget: ${skipped.join(", ")}`,
@@ -637,7 +666,7 @@ export async function fetchQuotes(
     let stillMissing = unique.filter((symbol) => !finnhubBatch.has(symbol));
 
     let alphaBatch = new Map<string, YahooQuote>();
-    if (stillMissing.length > 0 && isAlphaVantageEnabled()) {
+    if (stillMissing.length > 0 && !options?.skipPremarket && isAlphaVantageEnabled()) {
       providersAttempted.add("Alpha Vantage");
       const alphaStarted = Date.now();
       alphaBatch = await fetchAlphaVantageQuotes(stillMissing);
@@ -657,7 +686,7 @@ export async function fetchQuotes(
       warnings.push(
         `Skipped nasdaq_batch after the time budget: ${stillMissing.join(", ")}`,
       );
-    } else if (stillMissing.length > 0 && detectMarketSession() === "premarket") {
+    } else if (stillMissing.length > 0 && !options?.skipPremarket && detectMarketSession() === "premarket") {
       providersAttempted.add("Nasdaq");
       const nasdaqStarted = Date.now();
       if (!sharedPremarket) {
@@ -678,7 +707,7 @@ export async function fetchQuotes(
         cacheMisses: sharedPremarket.cacheMisses,
         source: "premarket_quotes",
       });
-    } else if (stillMissing.length > 0) {
+    } else if (stillMissing.length > 0 && !options?.skipPremarket) {
       providersAttempted.add("Nasdaq");
       const nasdaqStarted = Date.now();
       if (options?.concurrency != null) {
@@ -725,7 +754,7 @@ export async function fetchQuotes(
       warnings.push(
         `Skipped yahoo_spark_batch after the time budget: ${stillMissing.join(", ")}`,
       );
-    } else if (stillMissing.length > 0) {
+    } else if (stillMissing.length > 0 && !options?.skipPremarket) {
       if (isYahooRateLimited()) {
         providersAttempted.add("Yahoo Finance (skipped — rate-limited)");
         yahooResult.warnings.push(
@@ -791,7 +820,7 @@ export async function fetchQuotes(
       warnings.push(
         `Skipped individual_fallback after the time budget: ${unresolvedAfterBatch.join(", ")}`,
       );
-    } else if (unresolvedAfterBatch.length > 0) {
+    } else if (unresolvedAfterBatch.length > 0 && !options?.skipPremarket) {
       logger.info("Resolving remaining quotes individually", {
         symbols: unresolvedAfterBatch,
       });
@@ -846,13 +875,18 @@ export async function fetchQuotes(
       });
     }
 
-    const overlay = await fillPremarketQuotes(resolved, unique, sharedPremarket);
-    stages.push({
-      stage: "premarket_overlay",
-      durationMs: overlay?.durationMs ?? 0,
-      cacheHits: overlay?.cacheHits ?? 0,
-      cacheMisses: overlay?.cacheMisses ?? 0,
-    });
+    if (!options?.skipPremarket) {
+      const overlay = await fillPremarketQuotes(resolved, unique, sharedPremarket);
+      stages.push({
+        stage: "premarket_overlay",
+        durationMs: overlay?.durationMs ?? 0,
+        cacheHits: overlay?.cacheHits ?? 0,
+        cacheMisses: overlay?.cacheMisses ?? 0,
+        p50Ms: overlay?.p50Ms ?? null,
+        maxMs: overlay?.maxMs ?? null,
+        timeouts: overlay?.timeouts ?? 0,
+      });
+    }
 
     if (options?.skipCorroboration || quoteBudgetExhausted(options)) {
       stages.push({ stage: "nasdaq_corroboration", durationMs: 0 });

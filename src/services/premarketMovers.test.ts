@@ -92,6 +92,31 @@ describe("MarketWatch premarket parser", () => {
     assert.ok(filtered.leaders.every((item) => (item.changePercent ?? 0) > 0 && item.price != null));
     assert.ok(filtered.laggards.every((item) => (item.changePercent ?? 0) < 0));
     assert.ok(filtered.dropped >= 1);
+    assert.equal(
+      filtered.dropped,
+      filtered.dropReasons.price + filtered.dropReasons.volume + filtered.dropReasons.extremeMove,
+    );
+    assert.ok(filtered.dropReasons.volume >= 1);
+    const flagged = applyPremarketFilters(
+      {
+        leaders: [
+          {
+            symbol: "THIN",
+            name: "Thin Co",
+            price: 4,
+            volume: 10_000,
+            change: 0.4,
+            changePercent: 10,
+          },
+        ],
+        laggards: filtered.laggards,
+        mostActive: filtered.mostActive,
+      },
+      20,
+    );
+    const thinRow = flagged.leaders.find((item) => item.symbol === "THIN");
+    assert.equal(thinRow?.thinLiquidity, true);
+    assert.equal(thinRow?.avgDailyVolume, null);
     assert.notDeepEqual(
       filtered.leaders.map((item) => item.symbol),
       filtered.mostActive.map((item) => item.symbol),

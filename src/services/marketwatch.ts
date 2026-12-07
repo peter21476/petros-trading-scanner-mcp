@@ -252,27 +252,53 @@ export function premarketSourceIsValid(sections: PremarketSectionSets): boolean 
   return leaderKey !== laggardKey && leaderKey !== activeKey && laggardKey !== activeKey;
 }
 
+const THIN_DOLLAR_VOLUME = 250_000;
+
+export interface PremarketDropReasons {
+  price: number;
+  volume: number;
+  extremeMove: number;
+}
+
+function dropReason(row: MoverStock): keyof PremarketDropReasons | null {
+  if (row.price == null || row.price < MIN_PREMARKET_PRICE) {
+    return "price";
+  }
+  const volume = row.volume ?? 0;
+  if (volume < MIN_PREMARKET_VOLUME) {
+    return "volume";
+  }
+  if (
+    row.changePercent != null &&
+    Math.abs(row.changePercent) > EXTREME_MOVE_PERCENT &&
+    volume <= EXTREME_MOVE_VOLUME
+  ) {
+    return "extremeMove";
+  }
+  return null;
+}
+
+function withLiquidityFlag(row: MoverStock): MoverStock {
+  const dollar =
+    row.price != null && row.volume != null ? row.price * row.volume : null;
+  return {
+    ...row,
+    avgDailyVolume: row.avgDailyVolume ?? null,
+    thinLiquidity:
+      (row.price != null && row.price < MIN_PREMARKET_PRICE) ||
+      (dollar != null && dollar < THIN_DOLLAR_VOLUME),
+  };
+}
+
 export function applyPremarketFilters(
   sections: PremarketSectionSets,
   limit: number,
-): PremarketSectionSets & { dropped: number } {
-  let dropped = 0;
+): PremarketSectionSets & { dropped: number; dropReasons: PremarketDropReasons } {
+  const dropReasons: PremarketDropReasons = { price: 0, volume: 0, extremeMove: 0 };
   const keep = (row: MoverStock): boolean => {
-    if (row.price == null || row.price < MIN_PREMARKET_PRICE) {
-      dropped += 1;
-      return false;
-    }
-    const volume = row.volume ?? 0;
-    if (volume < MIN_PREMARKET_VOLUME) {
-      dropped += 1;
-      return false;
-    }
-    if (
-      row.changePercent != null &&
-      Math.abs(row.changePercent) > EXTREME_MOVE_PERCENT &&
-      volume <= EXTREME_MOVE_VOLUME
-    ) {
-      dropped += 1;
+    const reason = dropReason(row);
+    if (reason) {
+      dropReasons[reason] += 1;
       return false;
     }
     return true;
@@ -281,17 +307,26 @@ export function applyPremarketFilters(
   const leaders = sections.leaders
     .filter((row) => keep(row) && (row.changePercent ?? 0) > 0)
     .sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0))
-    .slice(0, limit);
+    .slice(0, limit)
+    .map(withLiquidityFlag);
   const laggards = sections.laggards
     .filter((row) => keep(row) && (row.changePercent ?? 0) < 0)
     .sort((a, b) => (a.changePercent ?? 0) - (b.changePercent ?? 0))
-    .slice(0, limit);
+    .slice(0, limit)
+    .map(withLiquidityFlag);
   const mostActive = sections.mostActive
     .filter((row) => keep(row))
     .sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
-    .slice(0, limit);
+    .slice(0, limit)
+    .map(withLiquidityFlag);
 
-  return { leaders, laggards, mostActive, dropped };
+  return {
+    leaders,
+    laggards,
+    mostActive,
+    dropped: dropReasons.price + dropReasons.volume + dropReasons.extremeMove,
+    dropReasons,
+  };
 }
 
 function isBlockedResponse(html: string): boolean {

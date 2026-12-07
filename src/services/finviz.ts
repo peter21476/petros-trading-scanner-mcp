@@ -394,6 +394,10 @@ const MONTHS: Record<string, number> = {
 export interface FinvizQuoteFacts {
   atrPercent: number | null;
   articles: Array<{ headline: string; publishedAt: string }>;
+  averageVolume: number | null;
+  fiveDayReturn: number | null;
+  twentyDayReturn: number | null;
+  priceVsMa20: number | null;
 }
 
 function snapshotValue($: cheerio.CheerioAPI, label: string): string | null {
@@ -441,6 +445,14 @@ export function parseFinvizQuoteFacts(html: string, now = new Date()): FinvizQuo
   const price = parseNumber(snapshotValue($, "Price"));
   const atr = parseNumber(snapshotValue($, "ATR (14)"));
   const atrPercent = price != null && price > 0 && atr != null && atr > 0 ? (atr / price) * 100 : null;
+  const averageVolume = parseVolume(snapshotValue($, "Avg Volume"));
+  const fiveDayReturn = parsePercent(snapshotValue($, "Perf Week"));
+  const twentyDayReturn = parsePercent(snapshotValue($, "Perf Month"));
+  const sma20 = parseNumber(snapshotValue($, "SMA20"));
+  const priceVsMa20 =
+    price != null && sma20 != null && sma20 > 0
+      ? Number((((price - sma20) / sma20) * 100).toFixed(2))
+      : null;
 
   const articles: FinvizQuoteFacts["articles"] = [];
   const today = getEasternDateKey(now);
@@ -462,7 +474,7 @@ export function parseFinvizQuoteFacts(html: string, now = new Date()): FinvizQuo
     articles.push({ headline, publishedAt: parsed.publishedAt });
   });
 
-  return { atrPercent, articles };
+  return { atrPercent, articles, averageVolume, fiveDayReturn, twentyDayReturn, priceVsMa20 };
 }
 
 export async function fetchFinvizQuoteFacts(symbol: string): Promise<FinvizQuoteFacts | null> {

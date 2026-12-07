@@ -8,6 +8,10 @@ import {
   extendedMovePercent,
   extendedMoveRisk,
   guardSuggestedAction,
+  isGapDown,
+  liquidityScoreFromAverage,
+  momentumScoreFromMoves,
+  volumeScoreTimeAdjusted,
 } from "./candidateScoring.js";
 import { stopsFromVolatility } from "./tradeAnalysis.js";
 import { tradingDaysUntil } from "../utils/marketSession.js";
@@ -83,6 +87,27 @@ describe("candidate catalysts and penalties", () => {
     );
   });
 
+  it("drops 10-20 conviction points on a +12% premarket gap and never returns buy_watch", () => {
+    const penalty = chasePenalty(12);
+    assert.ok(penalty >= 10 && penalty <= 20);
+    const conviction = 80 - penalty;
+    assert.ok(conviction <= 70 && conviction >= 60);
+    assert.equal(extendedMoveRisk(12), "Extended move: +12.0% — chasing risk");
+    assert.notEqual(
+      guardSuggestedAction({
+        action: "buy_watch",
+        extended: true,
+        weakMarket: false,
+        defensive: false,
+      }),
+      "buy_watch",
+    );
+    assert.equal(
+      extendedMovePercent({ premarketChangePercent: 12, sessionChangePercent: 1 }),
+      12,
+    );
+  });
+
   it("downgrades non-defensive names in a weak market and keeps a defensive ETF", () => {
     assert.equal(
       guardSuggestedAction({
@@ -112,6 +137,55 @@ describe("candidate catalysts and penalties", () => {
     assert.equal(tradingDaysUntil("2026-12-07", friday), 1);
     assert.equal(tradingDaysUntil("2026-12-08", friday), 2);
     assert.equal(tradingDaysUntil("2026-12-03", friday), null);
+  });
+
+  it("scores falling premarket momentum below flat and a gap-up above it", () => {
+    const down = momentumScoreFromMoves({ sessionMove: -5.02 });
+    const up = momentumScoreFromMoves({ sessionMove: 3.7 });
+    assert.ok(down != null && down < 5);
+    assert.ok(up != null && up > 5);
+    const stillDown = momentumScoreFromMoves({
+      sessionMove: -5.02,
+      fiveDayReturn: 20,
+      twentyDayReturn: 20,
+    });
+    assert.ok(stillDown != null && stillDown < 5);
+    const blendedDown = momentumScoreFromMoves({
+      sessionMove: -1,
+      fiveDayReturn: 30,
+      twentyDayReturn: 30,
+      priceVsMa20: 30,
+    });
+    assert.ok(blendedDown != null && blendedDown < 5);
+    assert.equal(momentumScoreFromMoves({ sessionMove: null }), null);
+    assert.equal(isGapDown({ usingPriorSession: false, premarketChangePercent: -5.02 }), true);
+    assert.equal(isGapDown({ usingPriorSession: true, premarketChangePercent: -5.02 }), false);
+    assert.equal(isGapDown({ usingPriorSession: false, premarketChangePercent: -2 }), false);
+  });
+
+  it("uses average daily volume for liquidity and leaves it null when missing", () => {
+    assert.equal(liquidityScoreFromAverage({ averageVolume: null, price: 600 }), null);
+    assert.equal(liquidityScoreFromAverage({ averageVolume: 0, price: 600 }), null);
+    const liquid = liquidityScoreFromAverage({ averageVolume: 12_000_000, price: 600 });
+    const thin = liquidityScoreFromAverage({ averageVolume: 50_000, price: 4 });
+    assert.ok(liquid != null && liquid > 7);
+    assert.ok(thin != null && thin < liquid);
+    const adjusted = volumeScoreTimeAdjusted({
+      printVolume: 200_000,
+      averageVolume: 12_000_000,
+      easternMinutes: 8 * 60 + 32,
+      session: "premarket",
+    });
+    assert.ok(adjusted != null && adjusted < 5);
+    assert.equal(
+      volumeScoreTimeAdjusted({
+        printVolume: 200_000,
+        averageVolume: null,
+        easternMinutes: 8 * 60 + 32,
+        session: "premarket",
+      }),
+      null,
+    );
   });
 
   it("sizes stops from each symbol's volatility inside 3–10%", () => {

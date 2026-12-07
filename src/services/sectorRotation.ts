@@ -42,6 +42,7 @@ const EARLY_SESSION_MINUTES = 20;
 const MIN_PROFILE_DAYS = 5;
 const PRIOR_SESSION_THEME = "Based on prior-session close";
 const EARLY_VOLUME_NOTE = "Too early in the session for a reliable volume ratio.";
+export const PREMARKET_VOLUME_NOTE = "premarket: volume ratio not meaningful";
 
 /** Cumulative share of a full session at each minute-after-the-open knot. */
 const U_CURVE_KNOTS = [
@@ -348,12 +349,28 @@ function emptyVolume(): VolumeRatioReading {
   };
 }
 
+export function premarketVolumeReading(now = new Date()): VolumeRatioReading | null {
+  if (detectMarketSession(now) !== "premarket") {
+    return null;
+  }
+  return {
+    volumeRatio: null,
+    volumeRatioTimeAdjusted: null,
+    volumeVsFullDayAvg: null,
+    volumeRatioNote: PREMARKET_VOLUME_NOTE,
+  };
+}
+
 async function volumeForEtf(
   etf: string,
   quote: YahooQuote | null,
   now: Date,
   warnings: string[],
 ): Promise<VolumeRatioReading> {
+  const premarket = premarketVolumeReading(now);
+  if (premarket) {
+    return premarket;
+  }
   const progress = regularSessionProgress(now);
   const chart = await fetchYahooChart(etf, "1mo", "5m");
   warnings.push(...chart.warnings);

@@ -15,7 +15,11 @@ import {
   extendedMovePercent,
   extendedMoveRisk,
   guardSuggestedAction,
+  isGapDown,
   isWeakMarket,
+  liquidityScoreFromAverage,
+  momentumScoreFromMoves,
+  volumeScoreTimeAdjusted,
   weakMarketRisk,
 } from "./candidateScoring.js";
 import {
@@ -29,6 +33,8 @@ import {
 } from "./tradeAnalysis.js";
 import { getTickerNews } from "./tickerNews.js";
 import { loadTradingContext } from "./tradingContext.js";
+import { getPremarketQuotes, type PremarketQuoteBatch } from "./premarketQuotes.js";
+import { scoreWatchlistSymbol } from "./scoring.js";
 import { isLeveragedEtf } from "./scoring.js";
 import {
   SEMICONDUCTOR_SYMBOLS,
@@ -48,7 +54,7 @@ import type {
 } from "../types/trading.js";
 import { TRADING_DISCLAIMER } from "../types/trading.js";
 import { mapWithConcurrency } from "../utils/asyncPool.js";
-import { detectMarketSession, tradingDaysUntil } from "../utils/marketSession.js";
+import { detectMarketSession, getEasternClock, tradingDaysUntil } from "../utils/marketSession.js";
 import { DEGRADED_CACHE_TTL_MS } from "./cache.js";
 import { isYahooRateLimited } from "../utils/yahooRateLimit.js";
 import type { TickerNewsArticle } from "../types/marketResearch.js";
@@ -58,6 +64,7 @@ import { logger } from "../utils/logger.js";
 const MEGA_CAP_TECH = ["AAPL", "MSFT", "GOOGL", "META", "AMZN", "NVDA"] as const;
 const INDEX_ETFS = ["QQQ", "SOXL", "TQQQ", "SPY"] as const;
 const UNIVERSE_CAP = 40;
+const PREMARKET_OVERLAY_LIMIT = 12;
 const NEWS_CONCURRENCY = 8;
 const NEWS_TIMEOUT_MS = 1_500;
 const NEWS_BATCH_DEADLINE_MS = 3_000;
@@ -112,11 +119,16 @@ function roundScore(value: number): number {
   return Number(value.toFixed(1));
 }
 
-function scoreFromVolume(volume: number | null, floorLog: number, ceilLog: number): number | null {
-  if (volume == null || volume <= 0) {
-    return null;
+function sessionMoveForScore(analysis: SymbolAnalysisInput): number | null {
+  if (analysis.signal.usingPriorSession) {
+    return analysis.signal.sessionChangePercent ?? analysis.signal.changePercent ?? null;
   }
-  return roundScore(scaleToTen(Math.log10(volume), floorLog, ceilLog));
+  return (
+    analysis.signal.premarketChangePercent ??
+    analysis.signal.changePercent ??
+    analysis.signal.sessionChangePercent ??
+    null
+  );
 }
 
 function computeSubScores(input: {
@@ -124,16 +136,19 @@ function computeSubScores(input: {
   market: MarketAnalysisBundle;
   setup: ReturnType<typeof buildTradeSetup>;
   catalystScore: number;
+  facts?: FinvizQuoteFacts | null;
 }): TradeCandidateScores {
   const { analysis, market, setup } = input;
-  const changePercent =
-    analysis.signal.sessionChangePercent ??
-    analysis.signal.changePercent ??
-    analysis.signal.premarketChangePercent ??
-    null;
-  const volume = analysis.quote?.volume ?? analysis.signal.volume ?? null;
+  const changePercent = sessionMoveForScore(analysis);
+  const printVolume = analysis.quote?.volume ?? analysis.signal.volume ?? null;
+  const averageVolume = input.facts?.averageVolume ?? null;
   const unusualVolume = analysis.finvizLists.includes("unusualVolume");
-  const measuredVolume = scoreFromVolume(volume, 5, 7.7);
+  const measuredVolume = volumeScoreTimeAdjusted({
+    printVolume,
+    averageVolume,
+    easternMinutes: getEasternClock(new Date()).minutes,
+    session: detectMarketSession(),
+  });
   const volumeScore =
     measuredVolume == null
       ? null
@@ -151,14 +166,22 @@ function computeSubScores(input: {
   }
 
   return {
-    momentumScore: changePercent == null ? null : roundScore(scaleToTen(changePercent, -3, 5)),
+    momentumScore: momentumScoreFromMoves({
+      sessionMove: changePercent,
+      fiveDayReturn: input.facts?.fiveDayReturn,
+      twentyDayReturn: input.facts?.twentyDayReturn,
+      priceVsMa20: input.facts?.priceVsMa20,
+    }),
     relativeStrengthScore:
       changePercent == null ? null : roundScore(scaleToTen(setup.relativeStrengthScore, 30, 85)),
     volumeScore,
     catalystScore: input.catalystScore,
     trendScore: roundScore(scaleToTen(analysis.signal.score, 3, 8.5)),
     riskRewardScore: null,
-    liquidityScore: scoreFromVolume(volume, 6, 8),
+    liquidityScore: liquidityScoreFromAverage({
+      averageVolume,
+      price: analysis.signal.price ?? analysis.quote?.price ?? null,
+    }),
     marketAlignmentScore,
   };
 }
@@ -551,6 +574,7 @@ function scoreCandidate(input: {
   heldSymbols: Set<string>;
   articles: TickerNewsArticle[];
   earningsTradingDays: number | null;
+  facts?: FinvizQuoteFacts | null;
 }): BestTradeCandidate | null {
   const setup = buildTradeSetup({
     symbolAnalysis: input.analysis,
@@ -574,6 +598,7 @@ function scoreCandidate(input: {
     market: input.market,
     setup,
     catalystScore: news.catalystScore,
+    facts: input.facts,
   });
 
   let penalties = 0;
@@ -614,7 +639,11 @@ function scoreCandidate(input: {
     convictionScore = clamp(convictionScore - chasePenalty(extended), 0, 100);
   }
 
-  const changePercent = input.analysis.signal.changePercent ?? null;
+  const changePercent = sessionMoveForScore(input.analysis);
+  const gapDown = isGapDown({
+    usingPriorSession: symbolIsPriorSession,
+    premarketChangePercent: input.analysis.signal.premarketChangePercent ?? null,
+  });
   const rawSetup = classifySetupType({
     symbol: input.analysis.symbol,
     changePercent,
@@ -622,16 +651,19 @@ function scoreCandidate(input: {
     relativeStrengthScore: setup.relativeStrengthScore,
     marketBias: input.market.marketBias,
   });
-  const setupType = mapSetupType(rawSetup, changePercent);
+  const setupType = gapDown ? "avoid" : mapSetupType(rawSetup, changePercent);
   const isHeld = input.heldSymbols.has(input.analysis.symbol);
   const weak = isWeakMarket(input.market.nasdaqFuturesChange, input.marketCondition);
   const defensive = DEFENSIVE_SYMBOLS.has(input.analysis.symbol);
-  const suggestedAction = guardSuggestedAction({
+  let suggestedAction = guardSuggestedAction({
     action: determineBestTradeAction(convictionScore, setupType, isHeld),
     extended: extended != null,
     weakMarket: weak,
     defensive,
   });
+  if (symbolIsPriorSession && suggestedAction === "buy_watch") {
+    suggestedAction = "wait_for_trigger";
+  }
 
   const priorityRisks: string[] = [];
   if (extended != null) {
@@ -756,6 +788,80 @@ function failureResponse(input: {
   };
 }
 
+function applyPremarketPrints(
+  analyses: Map<string, SymbolAnalysisInput>,
+  batch: PremarketQuoteBatch,
+  market: MarketAnalysisBundle,
+): void {
+  for (const symbol of batch.requested) {
+    const nasdaq = batch.quotes.get(symbol);
+    const analysis = analyses.get(symbol);
+    if (!analysis || nasdaq?.preMarketPrice == null || nasdaq.preMarketPrice <= 0) {
+      continue;
+    }
+    const quote = analysis.quote
+      ? {
+          ...analysis.quote,
+          preMarketPrice: nasdaq.preMarketPrice,
+          preMarketChangePercent: nasdaq.preMarketChangePercent,
+          volume: nasdaq.volume ?? analysis.quote.volume,
+          shortName: analysis.quote.shortName ?? nasdaq.shortName,
+          providerTimestamps: {
+            ...analysis.quote.providerTimestamps,
+            ...nasdaq.providerTimestamps,
+          },
+        }
+      : nasdaq;
+    const signal = scoreWatchlistSymbol({
+      symbol,
+      quote,
+      finvizLists: analysis.finvizLists,
+      headline: null,
+      marketBias: market.marketBias,
+      semiconductorStrength: market.semiconductorStrength,
+      nasdaqFuturesChange: market.nasdaqFuturesChange,
+    });
+    analyses.set(symbol, { ...analysis, quote, signal });
+  }
+}
+
+function scoreSymbolList(input: {
+  symbols: string[];
+  symbolAnalyses: Map<string, SymbolAnalysisInput>;
+  market: MarketAnalysisBundle;
+  marketCondition: ReturnType<typeof classifyMarketCondition>;
+  riskTolerance: RiskTolerance;
+  timeframe: TradeTimeframe;
+  heldSymbols: Set<string>;
+  newsBySymbol: Map<string, TickerNewsArticle[]>;
+  earningsDays: Map<string, number>;
+  facts: Map<string, FinvizQuoteFacts>;
+}): BestTradeCandidate[] {
+  const scored: BestTradeCandidate[] = [];
+  for (const symbol of input.symbols) {
+    const analysis = input.symbolAnalyses.get(symbol);
+    if (!analysis) {
+      continue;
+    }
+    const candidate = scoreCandidate({
+      analysis,
+      market: input.market,
+      marketCondition: input.marketCondition,
+      riskTolerance: input.riskTolerance,
+      timeframe: input.timeframe,
+      heldSymbols: input.heldSymbols,
+      articles: input.newsBySymbol.get(symbol) ?? [],
+      earningsTradingDays: input.earningsDays.get(symbol) ?? null,
+      facts: input.facts.get(symbol) ?? null,
+    });
+    if (candidate) {
+      scored.push(candidate);
+    }
+  }
+  scored.sort((left, right) => right.convictionScore - left.convictionScore);
+  return scored;
+}
+
 export async function getBestTradesToday(input: {
   symbols?: string[];
   maxResults?: number;
@@ -790,13 +896,27 @@ export async function getBestTradesToday(input: {
   try {
     const deadlineAt = started + TIME_BUDGET_MS;
     const sourceWarnings: string[] = [];
-    const stageDurations: Array<{ stage: string; durationMs: number }> = [];
+    const stageDurations: Array<{
+      stage: string;
+      durationMs: number;
+      cacheHits?: number;
+      cacheMisses?: number;
+      p50Ms?: number | null;
+      maxMs?: number | null;
+      timeouts?: number;
+    }> = [];
     const universeStarted = Date.now();
     const universe = await buildCandidateUniverse({
       symbols: input.symbols,
       sourceWarnings,
     });
-    const symbols = universe.symbols;
+    const portfolio = input.accountContext
+      ? portfolioFromAccountContext(input.accountContext)
+      : null;
+    const heldSymbols = new Set(
+      portfolio?.equityPositions.map((position) => position.symbol.toUpperCase()) ?? [],
+    );
+    const symbols = [...new Set([...universe.symbols, ...heldSymbols])];
     stageDurations.push({ stage: "universe", durationMs: Date.now() - universeStarted });
     logger.info("[best_trades] stage", {
       stage: "universe",
@@ -808,13 +928,15 @@ export async function getBestTradesToday(input: {
     const contextStarted = Date.now();
     const newsStarted = Date.now();
     const volatilityStarted = Date.now();
+    const premarketPass = detectMarketSession() === "premarket";
     const contextPromise = loadTradingContext(symbols, {
       quotes: {
         finvizSnapshot: universe.finviz?.data ?? null,
         deadlineAt,
-        concurrency: QUOTE_CONCURRENCY,
-        perCallTimeoutMs: QUOTE_TIMEOUT_MS,
+        concurrency: premarketPass ? PREMARKET_OVERLAY_LIMIT : QUOTE_CONCURRENCY,
+        perCallTimeoutMs: premarketPass ? 1_000 : QUOTE_TIMEOUT_MS,
         skipCorroboration: true,
+        skipPremarket: premarketPass,
       },
     }).then((value) => ({ value, durationMs: Date.now() - contextStarted }));
     const newsPromise = Promise.all([
@@ -825,23 +947,89 @@ export async function getBestTradesToday(input: {
       value,
       durationMs: Date.now() - volatilityStarted,
     }));
-    const [contextTimed, newsTimed, volatilityTimed] = await Promise.all([
-      contextPromise,
-      newsPromise,
-      volatilityPromise,
-    ]);
+    const contextTimed = await contextPromise;
     const { market, symbolAnalyses, warnings, stages: contextStages } = contextTimed.value;
-    const [newsBySymbol, earningsDays] = newsTimed.value;
-    stageDurations.push({ stage: "trading_context", durationMs: contextTimed.durationMs });
+    const quoteStage = contextStages.find((item) => item.stage === "context_quotes");
+    stageDurations.push({
+      stage: "trading_context",
+      durationMs: Math.max(0, contextTimed.durationMs - (quoteStage?.durationMs ?? 0)),
+    });
     stageDurations.push(...contextStages);
-    stageDurations.push({ stage: "candidate_news", durationMs: newsTimed.durationMs });
-    stageDurations.push({ stage: "volatility", durationMs: volatilityTimed.durationMs });
     logger.info("[best_trades] stage", {
       stage: "trading_context",
-      durationMs: contextTimed.durationMs,
+      durationMs: stageDurations.find((item) => item.stage === "trading_context")?.durationMs ?? 0,
       analyses: symbolAnalyses.size,
     });
     sourceWarnings.push(...warnings, ...market.warnings);
+
+    const marketSession = detectMarketSession();
+    const marketCondition = classifyMarketCondition({
+      marketBias: market.marketBias,
+      breadth: market.breadth,
+      nasdaqFuturesChange: market.nasdaqFuturesChange,
+    });
+    let overlay: PremarketQuoteBatch | null = null;
+    if (premarketPass) {
+      const ranked = scoreSymbolList({
+        symbols,
+        symbolAnalyses,
+        market,
+        marketCondition,
+        riskTolerance,
+        timeframe,
+        heldSymbols,
+        newsBySymbol: new Map(),
+        earningsDays: new Map(),
+        facts: new Map(),
+      });
+      const selected = ranked.slice(0, PREMARKET_OVERLAY_LIMIT).map((row) => row.symbol);
+      for (const symbol of symbols) {
+        if (selected.length >= PREMARKET_OVERLAY_LIMIT) {
+          break;
+        }
+        if (!selected.includes(symbol)) {
+          selected.push(symbol);
+        }
+      }
+      for (const symbol of heldSymbols) {
+        if (symbolAnalyses.has(symbol) && !selected.includes(symbol)) {
+          selected.push(symbol);
+        }
+      }
+      stage = "premarket_overlay";
+      overlay = await getPremarketQuotes(selected);
+      applyPremarketPrints(symbolAnalyses, overlay, market);
+      if (overlay.missing.length > 0) {
+        sourceWarnings.push(
+          `Premarket overlay kept ${overlay.missing.length} of ${overlay.requested.length} symbols on the prior session: ${overlay.missing.join(", ")}.`,
+        );
+      }
+      stageDurations.push({
+        stage: "premarket_overlay",
+        durationMs: overlay.durationMs,
+        cacheHits: overlay.cacheHits,
+        cacheMisses: overlay.cacheMisses,
+        p50Ms: overlay.p50Ms,
+        maxMs: overlay.maxMs,
+        timeouts: overlay.timeouts,
+      });
+      logger.info("[best_trades] stage", {
+        stage: "premarket_overlay",
+        durationMs: overlay.durationMs,
+        requested: overlay.requested.length,
+        resolved: overlay.quotes.size,
+        cacheHits: overlay.cacheHits,
+        cacheMisses: overlay.cacheMisses,
+        p50Ms: overlay.p50Ms,
+        maxMs: overlay.maxMs,
+        timeouts: overlay.timeouts,
+      });
+    }
+
+    const [newsTimed, volatilityTimed] = await Promise.all([newsPromise, volatilityPromise]);
+    const [newsBySymbol, earningsDays] = newsTimed.value;
+    stageDurations.push({ stage: "candidate_news", durationMs: newsTimed.durationMs });
+    stageDurations.push({ stage: "volatility", durationMs: volatilityTimed.durationMs });
 
     const budgetHit = Date.now() >= deadlineAt;
     const skipped = sourceWarnings.filter((warning) =>
@@ -853,43 +1041,22 @@ export async function getBestTradesToday(input: {
       );
     }
 
-    const marketSession = detectMarketSession();
-    const marketCondition = classifyMarketCondition({
-      marketBias: market.marketBias,
-      breadth: market.breadth,
-      nasdaqFuturesChange: market.nasdaqFuturesChange,
-    });
     const actionWindow = classifyActionWindow(marketCondition, marketSession);
-
-    const portfolio = input.accountContext
-      ? portfolioFromAccountContext(input.accountContext)
-      : null;
-    const heldSymbols = new Set(
-      portfolio?.equityPositions.map((position) => position.symbol.toUpperCase()) ?? [],
-    );
 
     stage = "scoring";
     const scoringStarted = Date.now();
-    const scored: BestTradeCandidate[] = [];
-    for (const symbol of symbols) {
-      const analysis = symbolAnalyses.get(symbol);
-      if (!analysis) {
-        continue;
-      }
-      const candidate = scoreCandidate({
-        analysis,
-        market,
-        marketCondition,
-        riskTolerance,
-        timeframe,
-        heldSymbols,
-        articles: newsBySymbol.get(symbol) ?? [],
-        earningsTradingDays: earningsDays.get(symbol) ?? null,
-      });
-      if (candidate) {
-        scored.push(candidate);
-      }
-    }
+    const scored = scoreSymbolList({
+      symbols,
+      symbolAnalyses,
+      market,
+      marketCondition,
+      riskTolerance,
+      timeframe,
+      heldSymbols,
+      newsBySymbol,
+      earningsDays,
+      facts: volatilityTimed.value,
+    });
     stageDurations.push({ stage: "scoring", durationMs: Date.now() - scoringStarted });
     logger.info("[best_trades] stage", {
       stage: "scoring",
@@ -897,7 +1064,12 @@ export async function getBestTradesToday(input: {
       scored: scored.length,
     });
 
-    scored.sort((a, b) => b.convictionScore - a.convictionScore);
+    scored.sort((left, right) => {
+      if (premarketPass && left.usingPriorSession !== right.usingPriorSession) {
+        return left.usingPriorSession ? 1 : -1;
+      }
+      return right.convictionScore - left.convictionScore;
+    });
     const results = scored.slice(0, maxResults).map((item, index) => ({
       ...item,
       rank: index + 1,

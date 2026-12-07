@@ -79,13 +79,16 @@ export async function loadTradingContext(
 
   stageStarted = Date.now();
   const premarketBatch =
-    detectMarketSession() === "premarket" ? await getPremarketQuotes(quoteSymbols) : undefined;
+    options?.quotes?.skipPremarket || detectMarketSession() !== "premarket"
+      ? undefined
+      : await getPremarketQuotes(quoteSymbols);
   const quoteResult = await fetchQuotes(quoteSymbols, {
     finvizSnapshot: options?.quotes?.finvizSnapshot ?? finviz.data ?? null,
     deadlineAt: options?.quotes?.deadlineAt,
     concurrency: options?.quotes?.concurrency,
     perCallTimeoutMs: options?.quotes?.perCallTimeoutMs,
     skipCorroboration: options?.quotes?.skipCorroboration,
+    skipPremarket: options?.quotes?.skipPremarket,
     premarketBatch,
   });
   stages.push({ stage: "context_quotes", durationMs: Date.now() - stageStarted });

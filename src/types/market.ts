@@ -36,6 +36,10 @@ export interface MoverStock {
   volume: number | null;
   change: number | null;
   changePercent: number | null;
+  /** 30-day average share volume when a quote page already has it. */
+  avgDailyVolume?: number | null;
+  /** Premarket dollar volume under $250k, or price under $2. */
+  thinLiquidity?: boolean;
 }
 
 export interface PremarketMoversResponse {

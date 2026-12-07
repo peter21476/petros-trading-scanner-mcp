@@ -5,6 +5,8 @@ import type { OhlcvBar } from "../types/marketResearch.js";
 import {
   buildRotationTheme,
   buildVolumeRatio,
+  PREMARKET_VOLUME_NOTE,
+  premarketVolumeReading,
   profileVolumeFraction,
   regularSessionProgress,
   uShapedVolumeFraction,
@@ -105,6 +107,16 @@ describe("time-adjusted sector volume", () => {
     assert.equal(reading.volumeRatio, 1);
     assert.equal(reading.volumeRatioTimeAdjusted, 1);
     assert.equal(reading.volumeRatioNote, null);
+  });
+
+  it("explains a missing premarket volume ratio", () => {
+    const reading = premarketVolumeReading(new Date("2026-12-07T13:32:00.000Z"));
+    assert.ok(reading);
+    assert.equal(reading.volumeRatio, null);
+    assert.equal(reading.volumeRatioTimeAdjusted, null);
+    assert.equal(reading.volumeRatioNote, PREMARKET_VOLUME_NOTE);
+    assert.equal(reading.volumeRatioNote, "premarket: volume ratio not meaningful");
+    assert.equal(premarketVolumeReading(new Date("2026-12-02T15:30:00.000Z")), null);
   });
 
   it("withholds the ratio in the first 20 minutes", () => {

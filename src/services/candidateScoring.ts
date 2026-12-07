@@ -1,5 +1,6 @@
 import type { OhlcvBar } from "../types/marketResearch.js";
 import type { BestTradeSuggestedAction } from "../types/trading.js";
+import type { MarketSession } from "../utils/marketSession.js";
 
 /** Defensive sector ETFs. Other names are treated as non-defensive. */
 export const DEFENSIVE_SYMBOLS = new Set(["XLP", "XLU", "XLV", "XLRE"]);
@@ -140,6 +141,130 @@ export function extendedMovePercent(input: {
     return null;
   }
   return Math.max(...candidates);
+}
+
+/**
+ * Long-setup momentum, 0–10. Five is a flat tape.
+ *
+ * sessionMove is the premarket percent change when the quote is live
+ * (usingPriorSession false). Otherwise it is the prior-session change.
+ * trendMove, when any input exists, is the average of the 5-day return,
+ * the 20-day return, and the percent distance of price from the 20-day average.
+ * combined = sessionMove when trendMove is missing, otherwise
+ * 0.6 * sessionMove + 0.4 * trendMove.
+ * The score scales combined from -8% (0) through 0% (5) to +8% (10).
+ * A negative session move is capped below 5, so a falling stock cannot
+ * post a high momentum score for a long setup.
+ */
+export function momentumScoreFromMoves(input: {
+  sessionMove: number | null;
+  fiveDayReturn?: number | null;
+  twentyDayReturn?: number | null;
+  priceVsMa20?: number | null;
+}): number | null {
+  if (input.sessionMove == null || !Number.isFinite(input.sessionMove)) {
+    return null;
+  }
+  const trendParts = [input.fiveDayReturn, input.twentyDayReturn, input.priceVsMa20].filter(
+    (value): value is number => value != null && Number.isFinite(value),
+  );
+  const trendMove =
+    trendParts.length === 0
+      ? null
+      : trendParts.reduce((sum, value) => sum + value, 0) / trendParts.length;
+  const combined =
+    trendMove == null ? input.sessionMove : input.sessionMove * 0.6 + trendMove * 0.4;
+  const clamped = Math.max(-8, Math.min(8, combined));
+  let score = Number((((clamped + 8) / 16) * 10).toFixed(1));
+  if (input.sessionMove < 0) {
+    score = Math.min(score, 4.9);
+  }
+  return score;
+}
+
+/** A live premarket drop of 3% or more. A prior-session decline is not a gap. */
+export function isGapDown(input: {
+  usingPriorSession: boolean;
+  premarketChangePercent: number | null;
+}): boolean {
+  return (
+    !input.usingPriorSession &&
+    input.premarketChangePercent != null &&
+    input.premarketChangePercent <= -3
+  );
+}
+
+/**
+ * Liquidity is the 30-day average share volume and its dollar value
+ * (average volume × price). It does not use the premarket print.
+ * Missing average volume is null, not zero.
+ * About 1e6 shares or $20M scores 5; about 1e7 shares or $200M scores 8.
+ */
+export function liquidityScoreFromAverage(input: {
+  averageVolume: number | null;
+  price: number | null;
+}): number | null {
+  const shares = input.averageVolume;
+  if (shares == null || !Number.isFinite(shares) || shares <= 0) {
+    return null;
+  }
+  const shareScore = scaleLog(shares, 5, 7.5);
+  if (input.price == null || !Number.isFinite(input.price) || input.price <= 0) {
+    return shareScore;
+  }
+  const dollarScore = scaleLog(shares * input.price, 6, 9);
+  return Number(((shareScore + dollarScore) / 2).toFixed(1));
+}
+
+/**
+ * volumeScore compares the current print with the slice of average daily
+ * volume expected by this clock time. Premarket (4:00–9:30 ET) is about 8%
+ * of the daily average by the open, scaled by how much of that window has
+ * elapsed. A ratio of 1 scores 5. Missing average volume or print volume
+ * is null, not zero.
+ */
+export function volumeScoreTimeAdjusted(input: {
+  printVolume: number | null;
+  averageVolume: number | null;
+  /** Minutes since midnight in America/New_York. */
+  easternMinutes: number;
+  session: MarketSession;
+}): number | null {
+  const print = input.printVolume;
+  const average = input.averageVolume;
+  if (
+    print == null ||
+    average == null ||
+    !Number.isFinite(print) ||
+    !Number.isFinite(average) ||
+    print <= 0 ||
+    average <= 0
+  ) {
+    return null;
+  }
+  const fraction = expectedVolumeFraction(input.session, input.easternMinutes);
+  const ratio = print / (average * fraction);
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return null;
+  }
+  return scaleLog(ratio, -1, 1);
+}
+
+function expectedVolumeFraction(session: MarketSession, easternMinutes: number): number {
+  if (session === "premarket") {
+    const elapsed = Math.min(330, Math.max(0, easternMinutes - 4 * 60));
+    return Math.max(0.01, (elapsed / 330) * 0.08);
+  }
+  if (session === "regular") {
+    const elapsed = Math.min(390, Math.max(0, easternMinutes - (9 * 60 + 30)));
+    return Math.max(0.05, elapsed / 390);
+  }
+  return 1;
+}
+
+function scaleLog(value: number, minLog: number, maxLog: number): number {
+  const scaled = ((Math.log10(value) - minLog) / (maxLog - minLog)) * 10;
+  return Number(Math.max(0, Math.min(10, scaled)).toFixed(1));
 }
 
 /** About 10 points at 8%, rising to 20 at 15% or more. */

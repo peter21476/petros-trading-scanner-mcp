@@ -253,8 +253,9 @@ function premarketFromSections(
   }
   const filtered = applyPremarketFilters(sections, limit);
   if (filtered.dropped > 0) {
+    const reasons = filtered.dropReasons;
     warnings.push(
-      `Dropped ${filtered.dropped} ${sessionLabel} rows that failed price, volume, or extreme-move checks.`,
+      `Dropped ${filtered.dropped} ${sessionLabel} rows (price ${reasons.price}, volume ${reasons.volume}, extreme-move ${reasons.extremeMove}).`,
     );
   }
   if (

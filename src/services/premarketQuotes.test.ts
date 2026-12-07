@@ -31,6 +31,8 @@ describe("getPremarketQuotes", () => {
     assert.equal(first.cacheHits, 0);
     assert.equal(first.cacheMisses, 2);
     assert.equal(first.quotes.size, 2);
+    assert.equal(first.timeouts, 0);
+    assert.ok(first.p50Ms != null && first.maxMs != null);
     assert.equal(second.cacheHits, 2);
     assert.equal(second.cacheMisses, 0);
     assert.equal(calls, 2);

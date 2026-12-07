@@ -6,10 +6,10 @@ import { finalizeQuote } from "../utils/quoteValidation.js";
 import { mapWithConcurrency } from "../utils/asyncPool.js";
 import { logger } from "../utils/logger.js";
 
-export const PREMARKET_QUOTE_CONCURRENCY = 6;
+export const PREMARKET_QUOTE_CONCURRENCY = 12;
 export const PREMARKET_QUOTE_TIMEOUT_MS = 4_000;
-/** One full attempt plus a single retry and backoff. Fast replies return immediately. */
-export const PREMARKET_QUOTE_DEADLINE_MS = 9_000;
+/** The overlay returns whatever has resolved when this deadline expires. */
+export const PREMARKET_QUOTE_DEADLINE_MS = 3_000;
 export const PREMARKET_QUOTE_RETRY_BACKOFF_MS = 400;
 export const PREMARKET_QUOTE_TTL_MS = 20_000;
 
@@ -53,6 +53,11 @@ export interface PremarketQuoteBatch {
   cacheMisses: number;
   missing: string[];
   durationMs: number;
+  /** Median completed Nasdaq call. Null when every symbol was a cache hit. */
+  p50Ms: number | null;
+  maxMs: number | null;
+  timeouts: number;
+  latencies: number[];
 }
 
 export function clearPremarketQuoteCache(): void {
@@ -97,34 +102,84 @@ export async function getPremarketQuotes(
   }
 
   const cacheHits = unique.length - misses.length;
+  const latencies: number[] = [];
+  const timeoutSymbols = new Set<string>();
+  const settled = new Set<string>();
   if (misses.length > 0) {
     const deadlineMs = limits?.deadlineMs ?? PREMARKET_QUOTE_DEADLINE_MS;
     const perCallMs = limits?.timeoutMs ?? PREMARKET_QUOTE_TIMEOUT_MS;
     const deadlineAt = Date.now() + deadlineMs;
-    await mapWithConcurrency(
-      misses,
-      limits?.concurrency ?? PREMARKET_QUOTE_CONCURRENCY,
-      async (symbol) => {
-      const remaining = deadlineAt - Date.now();
-      if (remaining < Math.min(200, deadlineMs)) {
+    let closed = false;
+    const markTimeout = (symbol: string): void => {
+      if (timeoutSymbols.has(symbol) || quotes.has(symbol)) {
         return;
       }
-      const attemptMs = Math.min(perCallMs, remaining);
-      const callBudget = Math.min(
-        remaining,
-        attemptMs * 2 + PREMARKET_QUOTE_RETRY_BACKOFF_MS,
+      timeoutSymbols.add(symbol);
+    };
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        closed = true;
+        resolve();
+      }, deadlineMs);
+      mapWithConcurrency(
+        misses,
+        limits?.concurrency ?? PREMARKET_QUOTE_CONCURRENCY,
+        async (symbol) => {
+          if (closed) {
+            markTimeout(symbol);
+            return;
+          }
+          const remaining = deadlineAt - Date.now();
+          if (remaining < Math.min(200, deadlineMs)) {
+            markTimeout(symbol);
+            return;
+          }
+          const attemptMs = Math.min(perCallMs, remaining);
+          const callBudget = Math.min(
+            remaining,
+            attemptMs * 2 + PREMARKET_QUOTE_RETRY_BACKOFF_MS,
+          );
+          const callStarted = Date.now();
+          const quote = await withTimeout(fetchQuote(symbol, attemptMs), callBudget);
+          const elapsed = Date.now() - callStarted;
+          latencies.push(elapsed);
+          if (closed) {
+            markTimeout(symbol);
+            return;
+          }
+          settled.add(symbol);
+          const usable = quote?.preMarketPrice != null && quote.preMarketPrice > 0 ? quote : null;
+          if (usable) {
+            cache.set(symbol, { quote: usable, storedAt: Date.now() });
+            quotes.set(symbol, usable);
+            return;
+          }
+          if (elapsed >= callBudget - 25) {
+            markTimeout(symbol);
+          }
+        },
+      ).then(
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
       );
-      const quote = await withTimeout(fetchQuote(symbol, attemptMs), callBudget);
-      const usable = quote?.preMarketPrice != null && quote.preMarketPrice > 0 ? quote : null;
-      if (usable) {
-        cache.set(symbol, { quote: usable, storedAt: Date.now() });
-        quotes.set(symbol, usable);
-      }
     });
+    closed = true;
+    for (const symbol of misses) {
+      if (!quotes.has(symbol) && !settled.has(symbol)) {
+        markTimeout(symbol);
+      }
+    }
   }
 
   const missing = unique.filter((symbol) => !quotes.has(symbol));
   const durationMs = Date.now() - started;
+  const timing = summarizeLatencies(latencies);
   logger.info("[quotes] premarket quotes", {
     requested: unique.length,
     resolved: quotes.size,
@@ -132,6 +187,9 @@ export async function getPremarketQuotes(
     cacheMisses: misses.length,
     missing: missing.length,
     durationMs,
+    p50Ms: timing.p50Ms,
+    maxMs: timing.maxMs,
+    timeouts: timeoutSymbols.size,
   });
 
   return {
@@ -141,6 +199,24 @@ export async function getPremarketQuotes(
     cacheMisses: misses.length,
     missing,
     durationMs,
+    p50Ms: timing.p50Ms,
+    maxMs: timing.maxMs,
+    timeouts: timeoutSymbols.size,
+    latencies,
+  };
+}
+
+function summarizeLatencies(latencies: number[]): { p50Ms: number | null; maxMs: number | null } {
+  if (latencies.length === 0) {
+    return { p50Ms: null, maxMs: null };
+  }
+  const sorted = [...latencies].sort((left, right) => left - right);
+  const mid = (sorted.length - 1) / 2;
+  const low = sorted[Math.floor(mid)] ?? 0;
+  const high = sorted[Math.ceil(mid)] ?? low;
+  return {
+    p50Ms: Math.round((low + high) / 2),
+    maxMs: sorted[sorted.length - 1] ?? null,
   };
 }
 
