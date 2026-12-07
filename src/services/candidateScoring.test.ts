@@ -40,16 +40,19 @@ describe("candidate catalysts and penalties", () => {
           publishedAt: "2026-12-04T15:30:00Z",
         },
         {
-          headline: "Broadcom raises guidance after a strong quarter and adds a long extra clause",
+          headline: "Broadcom wins a supply contract after a strong quarter and adds a long extra clause",
           publishedAt: "2026-12-04T14:00:00Z",
+          source: "Reuters",
         },
       ],
       now,
       { symbol: "AVGO", companyName: "Broadcom Inc" },
     );
     assert.equal(fresh.catalystScore, 8);
+    assert.equal(fresh.catalystSentiment, "positive");
+    assert.equal(fresh.catalystSource, "Reuters");
     assert.equal(fresh.catalysts.length, 1);
-    assert.match(fresh.catalysts[0]!, /^Broadcom raises guidance/);
+    assert.match(fresh.catalysts[0]!, /^Broadcom wins a supply contract/);
     assert.match(fresh.catalysts[0]!, /ago\)$/);
     assert.ok(fresh.catalysts[0]!.length <= 100 + " (2h ago)".length);
 
@@ -67,6 +70,8 @@ describe("candidate catalysts and penalties", () => {
     assert.equal(unrelated.catalystScore, 2);
     assert.deepEqual(unrelated.catalysts, []);
     assert.equal(none.catalystScore, 2);
+    assert.equal(none.catalystSentiment, null);
+    assert.equal(none.catalystSource, null);
     assert.deepEqual(none.catalysts, []);
   });
 
@@ -78,7 +83,7 @@ describe("candidate catalysts and penalties", () => {
           headline:
             "Dow, S&P 500, Nasdaq Futures Mixed After Trump Calls for a 'Giant' Fed Rate Cut",
           publishedAt: "2026-12-07T13:00:00Z",
-          primarySymbol: "MOD",
+          source: "Yahoo Finance",
         },
       ],
       at,
@@ -87,33 +92,101 @@ describe("candidate catalysts and penalties", () => {
     assert.equal(roundup.catalystScore, 2);
     assert.deepEqual(roundup.catalysts, []);
 
-    const tagged = catalystFromArticles(
+    const taggedOnly = catalystFromArticles(
       [
         {
           headline: "Industrial supplier wins a multi-year contract",
           publishedAt: "2026-12-07T13:00:00Z",
-          primarySymbol: "MOD",
+          source: "Yahoo Finance",
         },
       ],
       at,
       { symbol: "MOD", companyName: "Modexus Solutions" },
     );
-    assert.equal(tagged.catalystScore, 8);
-    assert.match(tagged.catalysts[0]!, /Industrial supplier/);
+    assert.equal(taggedOnly.catalystScore, 2);
+    assert.deepEqual(taggedOnly.catalysts, []);
+    assert.equal(taggedOnly.catalystSource, null);
+  });
 
-    const otherPrimary = catalystFromArticles(
+  it("keeps a headline only for symbols named in the title and scores its direction", () => {
+    const at = new Date("2026-12-07T14:00:00Z");
+    const broadcom = {
+      headline: "Broadcom wins a new AI contract",
+      publishedAt: "2026-12-07T13:00:00Z",
+      source: "Reuters",
+    };
+    const amd = catalystFromArticles([broadcom], at, {
+      symbol: "AMD",
+      companyName: "Advanced Micro Devices",
+    });
+    const avgo = catalystFromArticles([broadcom], at, {
+      symbol: "AVGO",
+      companyName: "Broadcom Inc",
+    });
+    assert.equal(amd.catalystScore, 2);
+    assert.deepEqual(amd.catalysts, []);
+    assert.equal(avgo.catalystScore, 8);
+    assert.equal(avgo.catalystSentiment, "positive");
+    assert.equal(avgo.catalystSource, "Reuters");
+
+    const amazonOnly = {
+      headline: "Amazon wins a cloud contract",
+      publishedAt: "2026-12-07T13:00:00Z",
+      source: "Bloomberg",
+    };
+    const googl = catalystFromArticles([amazonOnly], at, { symbol: "GOOGL" });
+    const amzn = catalystFromArticles([amazonOnly], at, { symbol: "AMZN" });
+    assert.deepEqual(googl.catalysts, []);
+    assert.equal(amzn.catalystScore, 8);
+    assert.match(amzn.catalysts[0]!, /^Amazon wins/);
+
+    const bothNamed = {
+      headline: "Alphabet and Amazon win approval for a joint cloud deal",
+      publishedAt: "2026-12-07T13:00:00Z",
+      source: "Bloomberg",
+    };
+    const googlNamed = catalystFromArticles([bothNamed], at, { symbol: "GOOGL" });
+    const amznNamed = catalystFromArticles([bothNamed], at, { symbol: "AMZN" });
+    assert.equal(googlNamed.catalysts.length, 1);
+    assert.equal(amznNamed.catalysts.length, 1);
+    assert.equal(googlNamed.catalystSentiment, "positive");
+
+    const roundup = {
+      headline: "Premarket Movers: Gainers and Losers Include AMD and NVDA",
+      publishedAt: "2026-12-07T13:00:00Z",
+      source: "Yahoo Finance",
+    };
+    const amdRoundup = catalystFromArticles([roundup], at, { symbol: "AMD" });
+    assert.equal(amdRoundup.catalystScore, 2);
+    assert.deepEqual(amdRoundup.catalysts, []);
+
+    const negative = catalystFromArticles(
       [
         {
-          headline: "Industrial supplier wins a multi-year contract",
+          headline: "Anthropic faces a probe over training data",
           publishedAt: "2026-12-07T13:00:00Z",
-          primarySymbol: "AAPL",
+          source: "WSJ",
         },
       ],
       at,
-      { symbol: "MOD", companyName: "Modexus Solutions" },
+      { symbol: "ANT" },
     );
-    assert.equal(otherPrimary.catalystScore, 2);
-    assert.deepEqual(otherPrimary.catalysts, []);
+    assert.equal(negative.catalystSentiment, "negative");
+    assert.equal(negative.catalystScore, 1);
+    assert.equal(negative.catalystSource, "WSJ");
+
+    const mild = catalystFromArticles(
+      [
+        {
+          headline: "Meta gets a downgrade from a major broker",
+          publishedAt: "2026-12-07T13:00:00Z",
+        },
+      ],
+      at,
+      { symbol: "META" },
+    );
+    assert.equal(mild.catalystSentiment, "negative");
+    assert.equal(mild.catalystScore, 2);
   });
 
   it("penalizes an extended up move and blocks buy_watch", () => {

@@ -417,13 +417,19 @@ function applyPrefetchedFacts(
     const fact = facts.get(result.symbol);
     const percent = fact?.atrPercent;
     if (result.catalysts.length === 0 && fact) {
-      const news = catalystFromArticles(fact.articles, new Date(), {
-        symbol: result.symbol,
-        companyName: result.companyName,
-      });
+      const news = catalystFromArticles(
+        fact.articles.map((article) => ({ ...article, source: "Finviz" })),
+        new Date(),
+        {
+          symbol: result.symbol,
+          companyName: result.companyName,
+        },
+      );
       if (news.catalysts.length > 0) {
         const previous = result.scores.catalystScore ?? 2;
         result.catalysts = news.catalysts;
+        result.catalystSentiment = news.catalystSentiment;
+        result.catalystSource = news.catalystSource;
         result.scores = { ...result.scores, catalystScore: news.catalystScore };
         const bump = Math.round((news.catalystScore - previous) * SCORE_WEIGHTS.catalyst * 10);
         result.convictionScore = clamp(result.convictionScore + bump, 0, 100);
@@ -735,6 +741,8 @@ function scoreCandidate(input: {
     riskReward: setup.riskReward,
     scores,
     catalysts: news.catalysts,
+    catalystSentiment: news.catalystSentiment,
+    catalystSource: news.catalystSource,
     earningsWithin3Days: earningsSoon,
     scoreInputs: {
       changePct: changePercent,

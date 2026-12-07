@@ -111,6 +111,10 @@ export interface BestTradeCandidate {
   riskReward: RiskRewardMetrics;
   scores: TradeCandidateScores;
   catalysts: string[];
+  /** Direction of the headline used as the catalyst. Null when no headline qualified. */
+  catalystSentiment?: "positive" | "neutral" | "negative" | null;
+  /** Publisher of that headline. Null when no headline qualified. */
+  catalystSource?: string | null;
   /** True when the earnings calendar has this symbol within 3 trading days. */
   earningsWithin3Days?: boolean;
   scoreInputs?: ScoreInputs;

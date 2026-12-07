@@ -77,91 +77,146 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/**
+ * Names that do not appear in the ticker. A headline must contain one of
+ * these, or the ticker, as a whole word. A source tag is not enough.
+ */
+export const COMPANY_ALIASES: Record<string, readonly string[]> = {
+  GOOGL: ["Alphabet", "Google"],
+  GOOG: ["Alphabet", "Google"],
+  META: ["Meta"],
+  ANT: ["Anthropic"],
+  AMZN: ["Amazon"],
+};
+
+function containsWholeWord(headline: string, word: string): boolean {
+  if (word.length < 2) {
+    return false;
+  }
+  return new RegExp(`\\b${escapeRegExp(word)}\\b`, "i").test(headline);
+}
+
+/**
+ * Market roundups and mover lists are never a symbol catalyst, even when
+ * the title also names a ticker.
+ */
+export function isMarketRoundupHeadline(headline: string): boolean {
+  const text = headline.toLowerCase();
+  if (
+    text.includes("stock market today") ||
+    text.includes("premarket movers") ||
+    text.includes("gainers and losers") ||
+    text.includes("magnificent 7") ||
+    text.includes("magnificent seven") ||
+    /\bfutures\b/.test(text)
+  ) {
+    return true;
+  }
+  const indexMentions = [/\bdow\b/, /s\s*&\s*p/, /\bnasdaq\b/].filter((pattern) =>
+    pattern.test(text),
+  ).length;
+  return indexMentions >= 2;
+}
+
 /** A headline counts only when the title names the ticker or the company. */
 export function headlineMatchesSymbol(
   headline: string,
   symbol: string,
   companyName?: string | null,
 ): boolean {
-  if (symbol.length >= 2 && new RegExp(`\\b${escapeRegExp(symbol)}\\b`, "i").test(headline)) {
-    return true;
+  if (isMarketRoundupHeadline(headline)) {
+    return false;
   }
+  const names = [symbol, ...(COMPANY_ALIASES[symbol.toUpperCase()] ?? [])];
   const token = companyNameToken(companyName);
-  if (!token) {
-    return false;
+  if (token) {
+    names.push(token);
   }
-  return new RegExp(`\\b${escapeRegExp(token)}\\b`, "i").test(headline);
+  return names.some((name) => containsWholeWord(headline, name));
 }
 
+const SEVERE_NEGATIVE_PHRASES = [
+  "investigation",
+  "filing delay",
+  "credit tightens",
+  "probe",
+  "lawsuit",
+];
+const MILD_NEGATIVE_PHRASES = ["downgrade", "miss", "cut"];
+const POSITIVE_PHRASES = ["upgrade", "beat", "wins", "contract", "approval"];
+
+export type CatalystSentiment = "positive" | "neutral" | "negative";
+
 /**
- * Market-wide roundups are never a symbol catalyst, even when the source
- * tags the symbol or the title happens to contain a ticker.
+ * Long-setup catalyst tone from the title alone.
+ * Positive (upgrade, beat, wins, contract, approval) scores 8.
+ * Neutral scores 5.
+ * A severe negative phrase (investigation, probe, lawsuit, filing delay,
+ * credit tightens) scores 1. A milder one (downgrade, miss, cut) scores 2.
+ * Any negative phrase wins over a positive one.
  */
-export function isMarketRoundupHeadline(headline: string): boolean {
-  const text = headline.toLowerCase();
-  if (text.includes("stock market today")) {
-    return true;
+export function classifyCatalystSentiment(headline: string): {
+  sentiment: CatalystSentiment;
+  score: number;
+} {
+  const severe = SEVERE_NEGATIVE_PHRASES.some((phrase) => containsWholeWord(headline, phrase));
+  const mild = MILD_NEGATIVE_PHRASES.some((phrase) => containsWholeWord(headline, phrase));
+  if (severe) {
+    return { sentiment: "negative", score: 1 };
   }
-  const indexMentions = [/\bdow\b/, /s\s*&\s*p/, /\bnasdaq\b/].filter((pattern) =>
-    pattern.test(text),
-  ).length;
-  if (indexMentions >= 2) {
-    return true;
+  if (mild) {
+    return { sentiment: "negative", score: 2 };
   }
-  return (
-    /\bfutures\b/.test(text) &&
-    (indexMentions >= 1 || /\b(stock|index|equity|market) futures\b/.test(text))
-  );
+  if (POSITIVE_PHRASES.some((phrase) => containsWholeWord(headline, phrase))) {
+    return { sentiment: "positive", score: 8 };
+  }
+  return { sentiment: "neutral", score: 5 };
 }
 
-function articleCountsForSymbol(
-  article: { headline: string; primarySymbol?: string | null },
-  subject: { symbol: string; companyName?: string | null },
-): boolean {
-  if (isMarketRoundupHeadline(article.headline)) {
-    return false;
-  }
-  if (headlineMatchesSymbol(article.headline, subject.symbol, subject.companyName)) {
-    return true;
-  }
-  return (
-    article.primarySymbol != null &&
-    article.primarySymbol.toUpperCase() === subject.symbol.toUpperCase()
-  );
+export interface CatalystReading {
+  catalystScore: number;
+  catalysts: string[];
+  catalystSentiment: CatalystSentiment | null;
+  catalystSource: string | null;
 }
 
 /**
- * Catalyst text is the newest relevant headline and its age.
+ * Catalyst text is the newest headline that names this symbol, plus its age.
+ * The same headline is kept only for symbols named in the title.
  * No matching article means a low score and an empty list.
  */
 export function catalystFromArticles(
-  articles: Array<{ headline: string; publishedAt: string; primarySymbol?: string | null }>,
+  articles: Array<{ headline: string; publishedAt: string; source?: string | null }>,
   now = new Date(),
   subject?: { symbol: string; companyName?: string | null },
-): { catalystScore: number; catalysts: string[] } {
+): CatalystReading {
   const dated = articles
     .map((article) => ({
       headline: article.headline.trim(),
       hours: ageHours(article.publishedAt, now),
-      primarySymbol: article.primarySymbol,
+      source: article.source ?? null,
     }))
     .filter(
-      (article): article is { headline: string; hours: number; primarySymbol: string | null | undefined } =>
+      (article): article is { headline: string; hours: number; source: string | null } =>
         article.headline.length > 0 &&
         article.hours != null &&
         article.hours >= 0 &&
-        (subject == null || articleCountsForSymbol(article, subject)),
+        (subject == null
+          ? !isMarketRoundupHeadline(article.headline)
+          : headlineMatchesSymbol(article.headline, subject.symbol, subject.companyName)),
     )
     .sort((left, right) => left.hours - right.hours);
 
   const top = dated[0];
   if (!top) {
-    return { catalystScore: 2, catalysts: [] };
+    return { catalystScore: 2, catalysts: [], catalystSentiment: null, catalystSource: null };
   }
 
-  const catalystScore = top.hours < 12 ? 8 : top.hours < 48 ? 5 : 2;
+  const tone = classifyCatalystSentiment(top.headline);
   return {
-    catalystScore,
+    catalystScore: tone.score,
+    catalystSentiment: tone.sentiment,
+    catalystSource: top.source,
     catalysts: [`${top.headline.slice(0, 100)} (${formatAge(top.hours)})`],
   };
 }
