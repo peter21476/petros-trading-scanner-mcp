@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { sharesFromFinnhubMetric } from "./finnhub.js";
 import {
   applyPremarketFilters,
   parseMarketWatchPremarketHtml,
@@ -117,6 +118,11 @@ describe("MarketWatch premarket parser", () => {
     const thinRow = flagged.leaders.find((item) => item.symbol === "THIN");
     assert.equal(thinRow?.thinLiquidity, true);
     assert.equal(thinRow?.avgDailyVolume, null);
+    assert.equal(
+      sharesFromFinnhubMetric({ "3MonthAverageTradingVolume": 12.4 }),
+      12_400_000,
+    );
+    assert.equal(sharesFromFinnhubMetric(null), null);
     assert.notDeepEqual(
       filtered.leaders.map((item) => item.symbol),
       filtered.mostActive.map((item) => item.symbol),

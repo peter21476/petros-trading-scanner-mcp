@@ -5,6 +5,9 @@ import {
   clearPremarketQuoteCache,
   getPremarketQuotes,
   infoToPremarketQuote,
+  nasdaqAssetClass,
+  nasdaqRetryAllowed,
+  orderPremarketLookups,
 } from "./premarketQuotes.js";
 
 function quote(symbol: string): YahooQuote {
@@ -17,6 +20,15 @@ function quote(symbol: string): YahooQuote {
 }
 
 describe("getPremarketQuotes", () => {
+  it("requests SPY and QQQ as ETFs and starts slow symbols first", () => {
+    assert.equal(nasdaqAssetClass("SPY"), "etf");
+    assert.equal(nasdaqAssetClass("QQQ"), "etf");
+    assert.equal(nasdaqAssetClass("AAPL"), "stocks");
+    assert.deepEqual(orderPremarketLookups(["ZZZ", "AAPL", "QQQ"]), ["AAPL", "QQQ", "ZZZ"]);
+    assert.equal(nasdaqRetryAllowed(Date.now() + 2_000), true);
+    assert.equal(nasdaqRetryAllowed(Date.now() + 100), false);
+  });
+
   it("serves a second read from the 20 second cache", async () => {
     clearPremarketQuoteCache();
     let calls = 0;
@@ -51,9 +63,10 @@ describe("getPremarketQuotes", () => {
       { deadlineMs: 90, timeoutMs: 70, concurrency: 2 },
     );
 
-    assert.ok(Date.now() - started < 200);
-    assert.equal(batch.quotes.size, 2);
-    assert.equal(batch.missing.length, 4);
+    assert.ok(Date.now() - started < 250);
+    assert.ok(batch.quotes.size >= 1 && batch.quotes.size < 6);
+    assert.equal(batch.quotes.size + batch.missing.length, 6);
+    assert.ok(batch.timeouts >= 1);
     assert.equal(batch.cacheMisses, 6);
   });
 

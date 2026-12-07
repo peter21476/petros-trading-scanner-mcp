@@ -128,6 +128,8 @@ export interface TickerNewsArticle {
   url: string;
   sentiment: "positive" | "negative" | "neutral";
   summary: string;
+  /** Set when the source tags this symbol as the article's primary subject. */
+  primarySymbol?: string | null;
 }
 
 export interface TickerNewsResponse {

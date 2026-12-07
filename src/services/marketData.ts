@@ -14,6 +14,8 @@ import {
 } from "../utils/quoteConfidence.js";
 import { CACHE_TTL, DEGRADED_CACHE_TTL_MS, getCached } from "./cache.js";
 import { getPremarketQuotes } from "./premarketQuotes.js";
+import { fetchFinnhubAverageVolume, isFinnhubEnabled } from "./finnhub.js";
+import { mapWithConcurrency } from "../utils/asyncPool.js";
 import {
   fetchFinvizEarnings,
   fetchFinvizHomepage,
@@ -418,13 +420,71 @@ async function premarketSessionMovers(limit: number): Promise<PremarketMoversRes
   return emptyMovers("unavailable", warnings, "premarket");
 }
 
+/**
+ * Mover rows from MarketWatch and the Finviz screener do not carry average
+ * daily volume. Finnhub /stock/metric is one small JSON call and fills the
+ * first 20 symbols when FINNHUB_API_KEY is set (3-month average, in shares).
+ * The Finviz quote pages already used for volatility are not reused here:
+ * they are not cached, and a page per mover would blow this tool's budget.
+ * Without a Finnhub key, avgDailyVolume stays null.
+ */
+async function fillAverageDailyVolume(
+  response: PremarketMoversResponse,
+): Promise<PremarketMoversResponse> {
+  if (!isFinnhubEnabled()) {
+    return response;
+  }
+  const symbols: string[] = [];
+  const seen = new Set<string>();
+  for (const row of [...response.leaders, ...response.laggards, ...response.mostActive]) {
+    if (symbols.length >= 20) {
+      break;
+    }
+    if (row.avgDailyVolume != null || seen.has(row.symbol)) {
+      continue;
+    }
+    seen.add(row.symbol);
+    symbols.push(row.symbol);
+  }
+  const volumes = new Map<string, number>();
+  const deadline = Date.now() + 1_500;
+  await mapWithConcurrency(symbols, 5, async (symbol) => {
+    if (Date.now() >= deadline) {
+      return;
+    }
+    const volume = await fetchFinnhubAverageVolume(symbol, 800);
+    if (volume != null) {
+      volumes.set(symbol, volume);
+    }
+  });
+  const apply = (rows: MoverStock[]): MoverStock[] =>
+    rows.map((row) => {
+      if (row.avgDailyVolume != null) {
+        return row;
+      }
+      const volume = volumes.get(row.symbol);
+      return volume == null ? row : { ...row, avgDailyVolume: volume };
+    });
+  return {
+    ...response,
+    leaders: apply(response.leaders),
+    laggards: apply(response.laggards),
+    mostActive: apply(response.mostActive),
+  };
+}
+
 export async function getPremarketMovers(limit = 20): Promise<PremarketMoversResponse> {
   const session = detectMarketSession();
   const sessionLabel = session === "premarket" ? "premarket" : "regular";
   return getCached(
-    `tool:premarket:v4:${sessionLabel}:${limit}`,
+    `tool:premarket:v5:${sessionLabel}:${limit}`,
     CACHE_TTL.MARKET_DATA_MS,
-    () => (sessionLabel === "premarket" ? premarketSessionMovers(limit) : regularSessionMovers(limit)),
+    async () =>
+      fillAverageDailyVolume(
+        sessionLabel === "premarket"
+          ? await premarketSessionMovers(limit)
+          : await regularSessionMovers(limit),
+      ),
     {
       ttlForValue: (value) =>
         value.leaders.length === 0 || value.laggards.length === 0 || value.mostActive.length === 0

@@ -19,6 +19,18 @@ interface YahooNewsItem {
   publisher?: string;
   providerPublishTime?: number;
   link?: string;
+  relatedTickers?: string[];
+}
+
+/** First non-index ticker, when that ticker is the symbol this search was for. */
+function primaryTaggedSymbol(tickers: string[] | undefined, symbol: string): string | null {
+  if (!tickers?.length) {
+    return null;
+  }
+  const equity = tickers
+    .map((ticker) => ticker.toUpperCase())
+    .filter((ticker) => ticker.length > 0 && !ticker.startsWith("^") && !ticker.includes("="));
+  return equity[0] === symbol.toUpperCase() ? symbol.toUpperCase() : null;
 }
 
 function sentimentToScore(sentiment: "positive" | "negative" | "neutral"): number {
@@ -69,6 +81,7 @@ async function fetchFinnhubNews(
       url: item.url ?? "",
       sentiment,
       summary: oneSentenceSummary(headline, item.summary),
+      primarySymbol: symbol.toUpperCase(),
     };
   });
 
@@ -100,6 +113,7 @@ async function fetchYahooNews(
       url: item.link ?? "",
       sentiment,
       summary: oneSentenceSummary(headline),
+      primarySymbol: primaryTaggedSymbol(item.relatedTickers, symbol),
     };
   });
 

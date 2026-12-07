@@ -7,7 +7,16 @@ export type SetupType =
   | "reversal"
   | "continuation"
   | "momentum"
+  | "gap_chase"
   | "avoid";
+
+/** Inputs behind momentumScore, so a saturated or backwards score can be audited. */
+export interface ScoreInputs {
+  changePct: number | null;
+  atrPct: number | null;
+  ret5d: number | null;
+  ret20d: number | null;
+}
 
 export type BestTradeSuggestedAction =
   | "buy_watch"
@@ -104,6 +113,7 @@ export interface BestTradeCandidate {
   catalysts: string[];
   /** True when the earnings calendar has this symbol within 3 trading days. */
   earningsWithin3Days?: boolean;
+  scoreInputs?: ScoreInputs;
   risks: string[];
   whyThisTrade: string;
   invalidationConditions: string[];

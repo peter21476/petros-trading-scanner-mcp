@@ -1,5 +1,5 @@
 import type { OhlcvBar } from "../types/marketResearch.js";
-import type { BestTradeSuggestedAction } from "../types/trading.js";
+import type { BestTradeSuggestedAction, SetupType } from "../types/trading.js";
 import type { MarketSession } from "../utils/marketSession.js";
 
 /** Defensive sector ETFs. Other names are treated as non-defensive. */
@@ -94,11 +94,48 @@ export function headlineMatchesSymbol(
 }
 
 /**
+ * Market-wide roundups are never a symbol catalyst, even when the source
+ * tags the symbol or the title happens to contain a ticker.
+ */
+export function isMarketRoundupHeadline(headline: string): boolean {
+  const text = headline.toLowerCase();
+  if (text.includes("stock market today")) {
+    return true;
+  }
+  const indexMentions = [/\bdow\b/, /s\s*&\s*p/, /\bnasdaq\b/].filter((pattern) =>
+    pattern.test(text),
+  ).length;
+  if (indexMentions >= 2) {
+    return true;
+  }
+  return (
+    /\bfutures\b/.test(text) &&
+    (indexMentions >= 1 || /\b(stock|index|equity|market) futures\b/.test(text))
+  );
+}
+
+function articleCountsForSymbol(
+  article: { headline: string; primarySymbol?: string | null },
+  subject: { symbol: string; companyName?: string | null },
+): boolean {
+  if (isMarketRoundupHeadline(article.headline)) {
+    return false;
+  }
+  if (headlineMatchesSymbol(article.headline, subject.symbol, subject.companyName)) {
+    return true;
+  }
+  return (
+    article.primarySymbol != null &&
+    article.primarySymbol.toUpperCase() === subject.symbol.toUpperCase()
+  );
+}
+
+/**
  * Catalyst text is the newest relevant headline and its age.
  * No matching article means a low score and an empty list.
  */
 export function catalystFromArticles(
-  articles: Array<{ headline: string; publishedAt: string }>,
+  articles: Array<{ headline: string; publishedAt: string; primarySymbol?: string | null }>,
   now = new Date(),
   subject?: { symbol: string; companyName?: string | null },
 ): { catalystScore: number; catalysts: string[] } {
@@ -106,14 +143,14 @@ export function catalystFromArticles(
     .map((article) => ({
       headline: article.headline.trim(),
       hours: ageHours(article.publishedAt, now),
+      primarySymbol: article.primarySymbol,
     }))
     .filter(
-      (article): article is { headline: string; hours: number } =>
+      (article): article is { headline: string; hours: number; primarySymbol: string | null | undefined } =>
         article.headline.length > 0 &&
         article.hours != null &&
         article.hours >= 0 &&
-        (subject == null ||
-          headlineMatchesSymbol(article.headline, subject.symbol, subject.companyName)),
+        (subject == null || articleCountsForSymbol(article, subject)),
     )
     .sort((left, right) => left.hours - right.hours);
 
@@ -144,42 +181,49 @@ export function extendedMovePercent(input: {
 }
 
 /**
- * Long-setup momentum, 0–10. Five is a flat tape.
+ * Long-setup momentum, 0–10, centered at 5 (a flat tape).
  *
  * sessionMove is the premarket percent change when the quote is live
  * (usingPriorSession false). Otherwise it is the prior-session change.
- * trendMove, when any input exists, is the average of the 5-day return,
- * the 20-day return, and the percent distance of price from the 20-day average.
- * combined = sessionMove when trendMove is missing, otherwise
- * 0.6 * sessionMove + 0.4 * trendMove.
- * The score scales combined from -8% (0) through 0% (5) to +8% (10).
- * A negative session move is capped below 5, so a falling stock cannot
- * post a high momentum score for a long setup.
+ * atrPct is that symbol's ATR as a percent of price. A missing ATR uses 2
+ * so the score still has a scale; scoreInputs.atrPct stays null in that case.
+ * sessionPoints = (sessionMove / atrPct) * 2.5, so a move of one ATR is ±2.5 points.
+ * trendPoints, when either return exists, is the average of the 5-day and
+ * 20-day returns on the same ATR scale at half weight (one ATR of multi-day
+ * return is ±1.25 points).
+ * combined = sessionPoints when trendPoints is missing, otherwise
+ * 0.7 * sessionPoints + 0.3 * trendPoints.
+ * score = clamp(5 + combined, 0, 10).
+ * A negative session stays at or below 4.9. A drop of one ATR or more is
+ * capped at 2, so a falling stock cannot post a high momentum score for a long setup.
  */
 export function momentumScoreFromMoves(input: {
   sessionMove: number | null;
+  atrPct?: number | null;
   fiveDayReturn?: number | null;
   twentyDayReturn?: number | null;
-  priceVsMa20?: number | null;
 }): number | null {
   if (input.sessionMove == null || !Number.isFinite(input.sessionMove)) {
     return null;
   }
-  const trendParts = [input.fiveDayReturn, input.twentyDayReturn, input.priceVsMa20].filter(
+  const atr =
+    input.atrPct != null && Number.isFinite(input.atrPct) && input.atrPct > 0
+      ? input.atrPct
+      : 2;
+  const sessionPoints = (input.sessionMove / atr) * 2.5;
+  const trendReturns = [input.fiveDayReturn, input.twentyDayReturn].filter(
     (value): value is number => value != null && Number.isFinite(value),
   );
-  const trendMove =
-    trendParts.length === 0
+  const trendPoints =
+    trendReturns.length === 0
       ? null
-      : trendParts.reduce((sum, value) => sum + value, 0) / trendParts.length;
-  const combined =
-    trendMove == null ? input.sessionMove : input.sessionMove * 0.6 + trendMove * 0.4;
-  const clamped = Math.max(-8, Math.min(8, combined));
-  let score = Number((((clamped + 8) / 16) * 10).toFixed(1));
+      : (trendReturns.reduce((sum, value) => sum + value, 0) / trendReturns.length / atr) * 1.25;
+  const combined = trendPoints == null ? sessionPoints : sessionPoints * 0.7 + trendPoints * 0.3;
+  let score = Math.max(0, Math.min(10, 5 + combined));
   if (input.sessionMove < 0) {
-    score = Math.min(score, 4.9);
+    score = Math.min(score, input.sessionMove / atr <= -1 ? 2 : 4.9);
   }
-  return score;
+  return Number(score.toFixed(1));
 }
 
 /** A live premarket drop of 3% or more. A prior-session decline is not a gap. */
@@ -267,7 +311,75 @@ function scaleLog(value: number, minLog: number, maxLog: number): number {
   return Number(Math.max(0, Math.min(10, scaled)).toFixed(1));
 }
 
-/** About 10 points at 8%, rising to 20 at 15% or more. */
+export interface GapDisciplineResult {
+  convictionScore: number;
+  suggestedAction: BestTradeSuggestedAction;
+  setupType: SetupType;
+  /** Upside move of at least 8%, when one exists. */
+  extendedMove: number | null;
+}
+
+/**
+ * Gap rules use the larger of the premarket and session moves.
+ * +8% to +15%: subtract the 10–20 point chase penalty and never buy_watch.
+ * +15% to +25%: cap conviction at 50 and never buy_watch.
+ * +25% or more: cap conviction at 40, suggestedAction avoid, setupType gap_chase.
+ * A long setup down 15% or more is avoid. Pass penaltyAlreadyApplied when the
+ * 8–15% penalty is already in the score so a later pass only tightens caps.
+ */
+export function applyGapDiscipline(input: {
+  convictionScore: number;
+  suggestedAction: BestTradeSuggestedAction;
+  setupType: SetupType;
+  premarketChangePercent: number | null;
+  sessionChangePercent: number | null;
+  penaltyAlreadyApplied?: boolean;
+}): GapDisciplineResult {
+  const upside = extendedMovePercent({
+    premarketChangePercent: input.premarketChangePercent,
+    sessionChangePercent: input.sessionChangePercent,
+  });
+  const downsideCandidates = [input.premarketChangePercent, input.sessionChangePercent].filter(
+    (value): value is number => value != null && Number.isFinite(value) && value <= -15,
+  );
+  const downside = downsideCandidates.length === 0 ? null : Math.min(...downsideCandidates);
+
+  let convictionScore = input.convictionScore;
+  let suggestedAction = input.suggestedAction;
+  let setupType = input.setupType;
+
+  if (upside != null && upside >= 25) {
+    convictionScore = Math.min(convictionScore, 40);
+    suggestedAction = "avoid";
+    setupType = "gap_chase";
+  } else if (upside != null && upside >= 15) {
+    convictionScore = Math.min(convictionScore, 50);
+    if (suggestedAction === "buy_watch") {
+      suggestedAction = "wait_for_trigger";
+    }
+  } else if (upside != null) {
+    if (!input.penaltyAlreadyApplied) {
+      convictionScore = Math.max(0, Math.min(100, convictionScore - chasePenalty(upside)));
+    }
+    if (suggestedAction === "buy_watch") {
+      suggestedAction = "wait_for_trigger";
+    }
+  }
+
+  if (downside != null && setupType !== "gap_chase") {
+    suggestedAction = "avoid";
+    setupType = "avoid";
+  }
+
+  return {
+    convictionScore,
+    suggestedAction,
+    setupType,
+    extendedMove: upside,
+  };
+}
+
+/** About 10 points at 8%, rising to 20 at 15% or more. Used for the +8% to +15% band. */
 export function chasePenalty(changePercent: number): number {
   if (changePercent < 8) {
     return 0;
@@ -310,8 +422,43 @@ export function weakMarketRisk(input: {
   return "Weak market: trending down — waiting for a trigger";
 }
 
-export function earningsRiskText(tradingDays: number): string {
-  return `Earnings in ${tradingDays} day${tradingDays === 1 ? "" : "s"}`;
+const EARNINGS_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+export function earningsRiskText(
+  tradingDays: number,
+  when?: { date: string; time?: "before_open" | "after_close" | "unknown" | null },
+): string {
+  const span =
+    tradingDays === 0
+      ? "Earnings today"
+      : `Earnings in ${tradingDays} day${tradingDays === 1 ? "" : "s"}`;
+  if (!when?.date) {
+    return span;
+  }
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(when.date);
+  const formatted = match
+    ? `${EARNINGS_MONTHS[Number(match[2]) - 1] ?? when.date} ${Number(match[3])}`
+    : when.date;
+  if (when.time === "before_open") {
+    return `${span} (${formatted}, before open)`;
+  }
+  if (when.time === "after_close") {
+    return `${span} (${formatted}, after close)`;
+  }
+  return `${span} (${formatted})`;
 }
 
 export function guardSuggestedAction(input: {

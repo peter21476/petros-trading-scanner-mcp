@@ -7,10 +7,91 @@ import { mapWithConcurrency } from "../utils/asyncPool.js";
 import { logger } from "../utils/logger.js";
 
 export const PREMARKET_QUOTE_CONCURRENCY = 12;
-export const PREMARKET_QUOTE_TIMEOUT_MS = 4_000;
+export const PREMARKET_QUOTE_TIMEOUT_MS = 2_500;
 /** The overlay returns whatever has resolved when this deadline expires. */
-export const PREMARKET_QUOTE_DEADLINE_MS = 3_000;
+export const PREMARKET_QUOTE_DEADLINE_MS = 3_500;
 export const PREMARKET_QUOTE_RETRY_BACKOFF_MS = 400;
+
+/** Mega-caps and index ETFs are the slow Nasdaq calls, so they start first. */
+const NASDAQ_LOOKUP_PRIORITY = [
+  "AAPL",
+  "META",
+  "AMZN",
+  "TSLA",
+  "NVDA",
+  "MSFT",
+  "GOOGL",
+  "AVGO",
+  "AMD",
+  "MU",
+  "SPY",
+  "QQQ",
+];
+
+const NASDAQ_ETF_SYMBOLS = new Set([
+  "SPY",
+  "QQQ",
+  "IWM",
+  "DIA",
+  "VOO",
+  "VTI",
+  "VEA",
+  "VWO",
+  "EEM",
+  "EFA",
+  "SOXL",
+  "SOXS",
+  "SMH",
+  "SOXX",
+  "TQQQ",
+  "SQQQ",
+  "UPRO",
+  "SPXU",
+  "TNA",
+  "TZA",
+  "TECL",
+  "TECS",
+  "FAS",
+  "FAZ",
+  "LABU",
+  "LABD",
+  "UDOW",
+  "SDOW",
+  "XLK",
+  "XLF",
+  "XLV",
+  "XLE",
+  "XLI",
+  "XLY",
+  "XLP",
+  "XLU",
+  "XLRE",
+  "XLB",
+  "XLC",
+  "ARKK",
+  "HYG",
+  "TLT",
+  "GLD",
+  "SLV",
+  "USO",
+]);
+
+export function nasdaqAssetClass(symbol: string): "stocks" | "etf" {
+  return NASDAQ_ETF_SYMBOLS.has(symbol.toUpperCase()) ? "etf" : "stocks";
+}
+
+export function orderPremarketLookups(symbols: string[]): string[] {
+  const rank = (symbol: string): number => {
+    const index = NASDAQ_LOOKUP_PRIORITY.indexOf(symbol);
+    return index === -1 ? NASDAQ_LOOKUP_PRIORITY.length : index;
+  };
+  return [...symbols].sort((left, right) => rank(left) - rank(right));
+}
+
+/** A retry needs the backoff plus a short second attempt before the batch deadline. */
+export function nasdaqRetryAllowed(deadlineAt: number, now = Date.now()): boolean {
+  return deadlineAt - now >= PREMARKET_QUOTE_RETRY_BACKOFF_MS + 200;
+}
 export const PREMARKET_QUOTE_TTL_MS = 20_000;
 
 const NASDAQ_HEADERS = {
@@ -100,6 +181,7 @@ export async function getPremarketQuotes(
     cache.delete(symbol);
     misses.push(symbol);
   }
+  const orderedMisses = orderPremarketLookups(misses);
 
   const cacheHits = unique.length - misses.length;
   const latencies: number[] = [];
@@ -109,12 +191,18 @@ export async function getPremarketQuotes(
     const deadlineMs = limits?.deadlineMs ?? PREMARKET_QUOTE_DEADLINE_MS;
     const perCallMs = limits?.timeoutMs ?? PREMARKET_QUOTE_TIMEOUT_MS;
     const deadlineAt = Date.now() + deadlineMs;
+    const loadQuote =
+      fetchQuote === fetchNasdaqPremarketQuote
+        ? (symbol: string, timeoutMs: number) =>
+            fetchNasdaqPremarketQuote(symbol, timeoutMs, deadlineAt)
+        : fetchQuote;
     let closed = false;
-    const markTimeout = (symbol: string): void => {
+    const markTimeout = (symbol: string, elapsedMs = 0): void => {
       if (timeoutSymbols.has(symbol) || quotes.has(symbol)) {
         return;
       }
       timeoutSymbols.add(symbol);
+      logPremarketTimeout(symbol, elapsedMs);
     };
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
@@ -122,7 +210,7 @@ export async function getPremarketQuotes(
         resolve();
       }, deadlineMs);
       mapWithConcurrency(
-        misses,
+        orderedMisses,
         limits?.concurrency ?? PREMARKET_QUOTE_CONCURRENCY,
         async (symbol) => {
           if (closed) {
@@ -130,23 +218,18 @@ export async function getPremarketQuotes(
             return;
           }
           const remaining = deadlineAt - Date.now();
-          if (remaining < Math.min(200, deadlineMs)) {
+          // Production deadlines skip only the last 200ms. A short deadline
+          // still starts a call when a third of the window is left.
+          const minStartMs = Math.min(200, Math.floor(deadlineMs / 3));
+          if (remaining < minStartMs) {
             markTimeout(symbol);
             return;
           }
           const attemptMs = Math.min(perCallMs, remaining);
-          const callBudget = Math.min(
-            remaining,
-            attemptMs * 2 + PREMARKET_QUOTE_RETRY_BACKOFF_MS,
-          );
           const callStarted = Date.now();
-          const quote = await withTimeout(fetchQuote(symbol, attemptMs), callBudget);
+          const quote = await withTimeout(loadQuote(symbol, attemptMs), remaining);
           const elapsed = Date.now() - callStarted;
           latencies.push(elapsed);
-          if (closed) {
-            markTimeout(symbol);
-            return;
-          }
           settled.add(symbol);
           const usable = quote?.preMarketPrice != null && quote.preMarketPrice > 0 ? quote : null;
           if (usable) {
@@ -154,8 +237,8 @@ export async function getPremarketQuotes(
             quotes.set(symbol, usable);
             return;
           }
-          if (elapsed >= callBudget - 25) {
-            markTimeout(symbol);
+          if (closed || elapsed >= remaining - 25) {
+            markTimeout(symbol, elapsed);
           }
         },
       ).then(
@@ -170,7 +253,7 @@ export async function getPremarketQuotes(
       );
     });
     closed = true;
-    for (const symbol of misses) {
+    for (const symbol of orderedMisses) {
       if (!quotes.has(symbol) && !settled.has(symbol)) {
         markTimeout(symbol);
       }
@@ -224,50 +307,104 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isRetryableQuoteError(error: unknown): boolean {
-  if (error instanceof FetchError && error.status === 429) {
-    return true;
-  }
+interface NasdaqAttemptRecord {
+  status: number | null;
+  latencyMs: number;
+  errorType: string;
+  assetClass: "stocks" | "etf";
+}
+
+const lastNasdaqAttempt = new Map<string, NasdaqAttemptRecord>();
+
+function quoteErrorType(error: unknown): { status: number | null; errorType: string } {
+  const status = error instanceof FetchError ? error.status ?? null : null;
   const message = error instanceof Error ? error.message : String(error);
-  return /timeout|429/i.test(message);
+  if (/timeout|aborted/i.test(message)) {
+    return { status, errorType: "timeout" };
+  }
+  if (status != null) {
+    return { status, errorType: `http_${status}` };
+  }
+  return { status, errorType: "fetch_error" };
+}
+
+function logPremarketTimeout(symbol: string, elapsedMs: number): void {
+  const attempt = lastNasdaqAttempt.get(symbol.toUpperCase());
+  logger.warn("[quotes] nasdaq premarket timeout", {
+    symbol,
+    status: attempt?.status ?? null,
+    latencyMs: attempt?.latencyMs ?? elapsedMs,
+    errorType: attempt?.errorType ?? "deadline",
+    assetClass: attempt?.assetClass ?? nasdaqAssetClass(symbol),
+  });
 }
 
 async function fetchNasdaqPremarketQuote(
   symbol: string,
   timeoutMs: number,
+  deadlineAt = Date.now() + timeoutMs,
 ): Promise<YahooQuote | null> {
   const apiSymbol = nasdaqInfoSymbol(symbol);
-  const started = Date.now();
-  const stocks = await fetchNasdaqInfo(apiSymbol, "stocks", timeoutMs);
-  if (stocks.quote) {
-    return { ...stocks.quote, symbol };
+  const assetClass = nasdaqAssetClass(symbol);
+  const primary = await fetchNasdaqInfo(symbol, apiSymbol, assetClass, timeoutMs, deadlineAt);
+  if (primary.quote) {
+    return { ...primary.quote, symbol };
   }
-  // A stock payload that is not a premarket print should not burn a second
-  // request. An empty stocks body is how Nasdaq answers for ETFs.
-  if (!stocks.transportError && !stocks.empty) {
+  // Known ETFs are requested as assetclass=etf. A stocks payload that is not
+  // a premarket print should not burn a second request. An empty stocks body
+  // is how Nasdaq answers for an ETF that was not in the known list.
+  if (assetClass === "etf" || (!primary.transportError && !primary.empty)) {
     return null;
   }
-  const remaining = timeoutMs - (Date.now() - started);
+  const remaining = deadlineAt - Date.now();
   if (remaining < 200) {
     return null;
   }
-  const etf = await fetchNasdaqInfo(apiSymbol, "etf", remaining);
+  const etf = await fetchNasdaqInfo(
+    symbol,
+    apiSymbol,
+    "etf",
+    Math.min(timeoutMs, remaining),
+    deadlineAt,
+  );
   return etf.quote ? { ...etf.quote, symbol } : null;
 }
 
 async function fetchNasdaqInfo(
+  symbol: string,
   apiSymbol: string,
   assetClass: "stocks" | "etf",
   timeoutMs: number,
+  deadlineAt: number,
 ): Promise<{ quote: YahooQuote | null; transportError: boolean; empty: boolean }> {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt === 1) {
+      if (!nasdaqRetryAllowed(deadlineAt)) {
+        break;
+      }
+      const backoff = Math.min(
+        PREMARKET_QUOTE_RETRY_BACKOFF_MS,
+        deadlineAt - Date.now() - 200,
+      );
+      await delay(Math.max(0, backoff));
+    }
+    const budget = Math.min(timeoutMs, deadlineAt - Date.now());
+    if (budget < 200) {
+      lastNasdaqAttempt.set(symbol.toUpperCase(), {
+        status: null,
+        latencyMs: 0,
+        errorType: "deadline",
+        assetClass,
+      });
+      break;
+    }
     const started = Date.now();
     try {
       const data = await fetchJson<NasdaqInfoResponse>(
         `https://api.nasdaq.com/api/quote/${encodeURIComponent(apiSymbol)}/info?assetclass=${assetClass}`,
         { headers: NASDAQ_HEADERS },
-        timeoutMs,
+        budget,
       );
       const quote = infoToPremarketQuote(apiSymbol, data);
       logNasdaqInfo(apiSymbol, assetClass, {
@@ -276,6 +413,9 @@ async function fetchNasdaqInfo(
         error: quote ? null : "premarket print rejected",
         data,
       });
+      if (quote) {
+        lastNasdaqAttempt.delete(symbol.toUpperCase());
+      }
       return {
         quote,
         transportError: false,
@@ -284,14 +424,21 @@ async function fetchNasdaqInfo(
     } catch (error) {
       lastError = error;
       const latencyMs = Date.now() - started;
+      const typed = quoteErrorType(error);
+      lastNasdaqAttempt.set(symbol.toUpperCase(), {
+        status: typed.status,
+        latencyMs,
+        errorType: typed.errorType,
+        assetClass,
+      });
       logNasdaqInfo(apiSymbol, assetClass, {
-        status: error instanceof FetchError ? error.status ?? null : null,
+        status: typed.status,
         latencyMs,
         error: error instanceof Error ? error.message : String(error),
         data: null,
       });
-      if (attempt === 0 && isRetryableQuoteError(error)) {
-        await delay(PREMARKET_QUOTE_RETRY_BACKOFF_MS);
+      const retryable = typed.errorType === "timeout" || typed.errorType === "http_429";
+      if (attempt === 0 && retryable && nasdaqRetryAllowed(deadlineAt)) {
         continue;
       }
       return { quote: null, transportError: true, empty: true };
@@ -300,7 +447,7 @@ async function fetchNasdaqInfo(
   logger.info("[quotes] nasdaq premarket", {
     symbol: apiSymbol,
     assetClass,
-    error: lastError instanceof Error ? lastError.message : String(lastError),
+    error: lastError instanceof Error ? lastError.message : String(lastError ?? "deadline"),
   });
   return { quote: null, transportError: true, empty: true };
 }

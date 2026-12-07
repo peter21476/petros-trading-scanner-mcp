@@ -81,3 +81,38 @@ export async function fetchFinnhubQuotes(
 
   return map;
 }
+
+interface FinnhubMetricResponse {
+  metric?: {
+    "3MonthAverageTradingVolume"?: number;
+    "10DayAverageTradingVolume"?: number;
+  };
+}
+
+/**
+ * Finnhub reports these averages in millions of shares.
+ * 3-month is the closer stand-in for a 30-day average; 10-day is the fallback.
+ */
+export function sharesFromFinnhubMetric(
+  metric: FinnhubMetricResponse["metric"] | null | undefined,
+): number | null {
+  const millions =
+    metric?.["3MonthAverageTradingVolume"] ?? metric?.["10DayAverageTradingVolume"];
+  if (millions == null || !Number.isFinite(millions) || millions <= 0) {
+    return null;
+  }
+  return Math.round(millions * 1_000_000);
+}
+
+export async function fetchFinnhubAverageVolume(
+  symbol: string,
+  timeoutMs = 1_000,
+): Promise<number | null> {
+  const token = process.env.FINNHUB_API_KEY?.trim();
+  if (!token) {
+    return null;
+  }
+  const url = `https://finnhub.io/api/v1/stock/metric?symbol=${encodeURIComponent(symbol)}&metric=all&token=${token}`;
+  const data = await safeFetchJson<FinnhubMetricResponse>(url, undefined, timeoutMs);
+  return sharesFromFinnhubMetric(data?.metric);
+}

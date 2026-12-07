@@ -8,11 +8,10 @@ import { getEarningsCalendar } from "./marketData.js";
 import { portfolioFromAccountContext } from "./portfolio.js";
 import { buildPortfolioRotationPlan } from "./portfolioRotation.js";
 import {
+  applyGapDiscipline,
   catalystFromArticles,
-  chasePenalty,
   DEFENSIVE_SYMBOLS,
   earningsRiskText,
-  extendedMovePercent,
   extendedMoveRisk,
   guardSuggestedAction,
   isGapDown,
@@ -62,7 +61,9 @@ import { prefixPriorSession, PRIOR_SESSION_SUMMARY } from "../utils/sessionQuote
 import { logger } from "../utils/logger.js";
 
 const MEGA_CAP_TECH = ["AAPL", "MSFT", "GOOGL", "META", "AMZN", "NVDA"] as const;
-const INDEX_ETFS = ["QQQ", "SOXL", "TQQQ", "SPY"] as const;
+const INDEX_ETFS = ["SOXL", "TQQQ"] as const;
+/** Broad index ETFs are market context, not ranked long candidates. */
+const CONTEXT_ONLY_SYMBOLS = new Set(["SPY", "QQQ"]);
 const UNIVERSE_CAP = 40;
 const PREMARKET_OVERLAY_LIMIT = 12;
 const NEWS_CONCURRENCY = 8;
@@ -168,9 +169,9 @@ function computeSubScores(input: {
   return {
     momentumScore: momentumScoreFromMoves({
       sessionMove: changePercent,
+      atrPct: input.facts?.atrPercent,
       fiveDayReturn: input.facts?.fiveDayReturn,
       twentyDayReturn: input.facts?.twentyDayReturn,
-      priceVsMa20: input.facts?.priceVsMa20,
     }),
     relativeStrengthScore:
       changePercent == null ? null : roundScore(scaleToTen(setup.relativeStrengthScore, 30, 85)),
@@ -359,8 +360,14 @@ async function loadCandidateNews(
   return news;
 }
 
-async function earningsDaysBySymbol(symbols: string[]): Promise<Map<string, number>> {
-  const days = new Map<string, number>();
+interface UpcomingEarnings {
+  tradingDays: number;
+  date: string;
+  time: "before_open" | "after_close" | "unknown";
+}
+
+async function earningsBySymbol(symbols: string[]): Promise<Map<string, UpcomingEarnings>> {
+  const days = new Map<string, UpcomingEarnings>();
   const wanted = new Set(symbols);
   try {
     const calendar = await getEarningsCalendar(7);
@@ -374,8 +381,8 @@ async function earningsDaysBySymbol(symbols: string[]): Promise<Map<string, numb
         continue;
       }
       const existing = days.get(symbol);
-      if (existing == null || until < existing) {
-        days.set(symbol, until);
+      if (existing == null || until < existing.tradingDays) {
+        days.set(symbol, { tradingDays: until, date: entry.date, time: entry.time });
       }
     }
   } catch (error) {
@@ -455,6 +462,31 @@ function applyPrefetchedFacts(
     }
     alignInvalidation(result);
     result.risks = uniqueStrings(result.risks);
+    tightenGapResult(result);
+  }
+}
+
+/** A later catalyst bump cannot undo a gap cap or turn a chase into buy_watch. */
+function tightenGapResult(result: BestTradeCandidate): void {
+  if (result.setupType === "gap_chase") {
+    result.convictionScore = Math.min(result.convictionScore, 40);
+    result.suggestedAction = "avoid";
+    return;
+  }
+  const extended = result.risks.find((risk) => risk.startsWith("Extended move:"));
+  const match = extended ? /Extended move: \+([\d.]+)%/.exec(extended) : null;
+  const percent = match ? Number(match[1]) : null;
+  if (percent != null && percent >= 25) {
+    result.convictionScore = Math.min(result.convictionScore, 40);
+    result.suggestedAction = "avoid";
+    result.setupType = "gap_chase";
+    return;
+  }
+  if (percent != null && percent >= 15) {
+    result.convictionScore = Math.min(result.convictionScore, 50);
+  }
+  if (percent != null && percent >= 8 && result.suggestedAction === "buy_watch") {
+    result.suggestedAction = "wait_for_trigger";
   }
 }
 
@@ -497,7 +529,7 @@ export function selectUniverseSymbols(
   const selected: string[] = [];
   const seen = new Set<string>();
   const push = (symbol: string) => {
-    if (selected.length >= cap || seen.has(symbol)) {
+    if (CONTEXT_ONLY_SYMBOLS.has(symbol) || selected.length >= cap || seen.has(symbol)) {
       return;
     }
     seen.add(symbol);
@@ -573,7 +605,7 @@ function scoreCandidate(input: {
   timeframe: TradeTimeframe;
   heldSymbols: Set<string>;
   articles: TickerNewsArticle[];
-  earningsTradingDays: number | null;
+  earnings: UpcomingEarnings | null;
   facts?: FinvizQuoteFacts | null;
 }): BestTradeCandidate | null {
   const setup = buildTradeSetup({
@@ -624,25 +656,19 @@ function scoreCandidate(input: {
     convictionScore = Math.min(convictionScore, 50);
   }
 
-  const earningsDays = input.earningsTradingDays;
-  const earningsSoon = earningsDays != null && earningsDays <= 2;
+  const earnings = input.earnings;
+  const earningsSoon = earnings != null && earnings.tradingDays <= 3;
   if (earningsSoon) {
     convictionScore = clamp(convictionScore - 10, 0, 100);
   }
 
-  const extended = extendedMovePercent({
-    premarketChangePercent: input.analysis.signal.premarketChangePercent ?? null,
-    sessionChangePercent:
-      input.analysis.signal.sessionChangePercent ?? input.analysis.signal.changePercent ?? null,
-  });
-  if (extended != null) {
-    convictionScore = clamp(convictionScore - chasePenalty(extended), 0, 100);
-  }
-
+  const premarketChangePercent = input.analysis.signal.premarketChangePercent ?? null;
+  const sessionChangePercent =
+    input.analysis.signal.sessionChangePercent ?? input.analysis.signal.changePercent ?? null;
   const changePercent = sessionMoveForScore(input.analysis);
   const gapDown = isGapDown({
     usingPriorSession: symbolIsPriorSession,
-    premarketChangePercent: input.analysis.signal.premarketChangePercent ?? null,
+    premarketChangePercent,
   });
   const rawSetup = classifySetupType({
     symbol: input.analysis.symbol,
@@ -651,23 +677,33 @@ function scoreCandidate(input: {
     relativeStrengthScore: setup.relativeStrengthScore,
     marketBias: input.market.marketBias,
   });
-  const setupType = gapDown ? "avoid" : mapSetupType(rawSetup, changePercent);
+  const preliminarySetup = gapDown ? "avoid" : mapSetupType(rawSetup, changePercent);
   const isHeld = input.heldSymbols.has(input.analysis.symbol);
   const weak = isWeakMarket(input.market.nasdaqFuturesChange, input.marketCondition);
   const defensive = DEFENSIVE_SYMBOLS.has(input.analysis.symbol);
-  let suggestedAction = guardSuggestedAction({
-    action: determineBestTradeAction(convictionScore, setupType, isHeld),
-    extended: extended != null,
+  const preliminaryAction = guardSuggestedAction({
+    action: determineBestTradeAction(convictionScore, preliminarySetup, isHeld),
+    extended: false,
     weakMarket: weak,
     defensive,
   });
+  const disciplined = applyGapDiscipline({
+    convictionScore,
+    suggestedAction: preliminaryAction,
+    setupType: preliminarySetup,
+    premarketChangePercent,
+    sessionChangePercent,
+  });
+  convictionScore = disciplined.convictionScore;
+  const setupType = disciplined.setupType;
+  let suggestedAction = disciplined.suggestedAction;
   if (symbolIsPriorSession && suggestedAction === "buy_watch") {
     suggestedAction = "wait_for_trigger";
   }
 
   const priorityRisks: string[] = [];
-  if (extended != null) {
-    priorityRisks.push(extendedMoveRisk(extended));
+  if (disciplined.extendedMove != null) {
+    priorityRisks.push(extendedMoveRisk(disciplined.extendedMove));
   }
   if (weak && !defensive) {
     const text = weakMarketRisk({
@@ -678,8 +714,10 @@ function scoreCandidate(input: {
       priorityRisks.push(text);
     }
   }
-  if (earningsSoon && earningsDays != null) {
-    priorityRisks.push(earningsRiskText(earningsDays));
+  if (earningsSoon && earnings != null) {
+    priorityRisks.push(
+      earningsRiskText(earnings.tradingDays, { date: earnings.date, time: earnings.time }),
+    );
   }
 
   return {
@@ -697,7 +735,13 @@ function scoreCandidate(input: {
     riskReward: setup.riskReward,
     scores,
     catalysts: news.catalysts,
-    earningsWithin3Days: earningsDays != null && earningsDays <= 3,
+    earningsWithin3Days: earningsSoon,
+    scoreInputs: {
+      changePct: changePercent,
+      atrPct: input.facts?.atrPercent ?? null,
+      ret5d: input.facts?.fiveDayReturn ?? null,
+      ret20d: input.facts?.twentyDayReturn ?? null,
+    },
     risks: uniqueStrings([
       ...priorityRisks,
       ...(symbolIsPriorSession
@@ -834,7 +878,7 @@ function scoreSymbolList(input: {
   timeframe: TradeTimeframe;
   heldSymbols: Set<string>;
   newsBySymbol: Map<string, TickerNewsArticle[]>;
-  earningsDays: Map<string, number>;
+  earningsBySymbol: Map<string, UpcomingEarnings>;
   facts: Map<string, FinvizQuoteFacts>;
 }): BestTradeCandidate[] {
   const scored: BestTradeCandidate[] = [];
@@ -851,7 +895,7 @@ function scoreSymbolList(input: {
       timeframe: input.timeframe,
       heldSymbols: input.heldSymbols,
       articles: input.newsBySymbol.get(symbol) ?? [],
-      earningsTradingDays: input.earningsDays.get(symbol) ?? null,
+      earnings: input.earningsBySymbol.get(symbol) ?? null,
       facts: input.facts.get(symbol) ?? null,
     });
     if (candidate) {
@@ -916,7 +960,9 @@ export async function getBestTradesToday(input: {
     const heldSymbols = new Set(
       portfolio?.equityPositions.map((position) => position.symbol.toUpperCase()) ?? [],
     );
-    const symbols = [...new Set([...universe.symbols, ...heldSymbols])];
+    const symbols = [...new Set([...universe.symbols, ...heldSymbols])].filter(
+      (symbol) => Boolean(input.symbols?.length) || !CONTEXT_ONLY_SYMBOLS.has(symbol),
+    );
     stageDurations.push({ stage: "universe", durationMs: Date.now() - universeStarted });
     logger.info("[best_trades] stage", {
       stage: "universe",
@@ -941,7 +987,7 @@ export async function getBestTradesToday(input: {
     }).then((value) => ({ value, durationMs: Date.now() - contextStarted }));
     const newsPromise = Promise.all([
       loadCandidateNews(symbols),
-      earningsDaysBySymbol(symbols),
+      earningsBySymbol(symbols),
     ]).then((value) => ({ value, durationMs: Date.now() - newsStarted }));
     const volatilityPromise = loadQuoteFacts(symbols).then((value) => ({
       value,
@@ -979,17 +1025,21 @@ export async function getBestTradesToday(input: {
         timeframe,
         heldSymbols,
         newsBySymbol: new Map(),
-        earningsDays: new Map(),
+        earningsBySymbol: new Map(),
         facts: new Map(),
       });
-      const selected = ranked.slice(0, PREMARKET_OVERLAY_LIMIT).map((row) => row.symbol);
+      const selected = ranked
+        .map((row) => row.symbol)
+        .filter((symbol) => !CONTEXT_ONLY_SYMBOLS.has(symbol))
+        .slice(0, PREMARKET_OVERLAY_LIMIT);
       for (const symbol of symbols) {
         if (selected.length >= PREMARKET_OVERLAY_LIMIT) {
           break;
         }
-        if (!selected.includes(symbol)) {
-          selected.push(symbol);
+        if (CONTEXT_ONLY_SYMBOLS.has(symbol) || selected.includes(symbol)) {
+          continue;
         }
+        selected.push(symbol);
       }
       for (const symbol of heldSymbols) {
         if (symbolAnalyses.has(symbol) && !selected.includes(symbol)) {
@@ -1027,7 +1077,7 @@ export async function getBestTradesToday(input: {
     }
 
     const [newsTimed, volatilityTimed] = await Promise.all([newsPromise, volatilityPromise]);
-    const [newsBySymbol, earningsDays] = newsTimed.value;
+    const [newsBySymbol, earningsBySymbolMap] = newsTimed.value;
     stageDurations.push({ stage: "candidate_news", durationMs: newsTimed.durationMs });
     stageDurations.push({ stage: "volatility", durationMs: volatilityTimed.durationMs });
 
@@ -1054,27 +1104,29 @@ export async function getBestTradesToday(input: {
       timeframe,
       heldSymbols,
       newsBySymbol,
-      earningsDays,
+      earningsBySymbol: earningsBySymbolMap,
       facts: volatilityTimed.value,
     });
+    applyPrefetchedFacts(scored, volatilityTimed.value);
+    scored.sort((left, right) => {
+      if (premarketPass && left.usingPriorSession !== right.usingPriorSession) {
+        return left.usingPriorSession ? 1 : -1;
+      }
+      if (right.convictionScore !== left.convictionScore) {
+        return right.convictionScore - left.convictionScore;
+      }
+      return (left.setupType === "gap_chase" ? 1 : 0) - (right.setupType === "gap_chase" ? 1 : 0);
+    });
+    const results = scored.slice(0, maxResults).map((item, index) => ({
+      ...item,
+      rank: index + 1,
+    }));
     stageDurations.push({ stage: "scoring", durationMs: Date.now() - scoringStarted });
     logger.info("[best_trades] stage", {
       stage: "scoring",
       durationMs: stageDurations.at(-1)!.durationMs,
       scored: scored.length,
     });
-
-    scored.sort((left, right) => {
-      if (premarketPass && left.usingPriorSession !== right.usingPriorSession) {
-        return left.usingPriorSession ? 1 : -1;
-      }
-      return right.convictionScore - left.convictionScore;
-    });
-    const results = scored.slice(0, maxResults).map((item, index) => ({
-      ...item,
-      rank: index + 1,
-    }));
-    applyPrefetchedFacts(results, volatilityTimed.value);
 
     stage = "response";
     const responseStarted = Date.now();

@@ -54,6 +54,20 @@ describe("best trades universe", () => {
     assert.equal(selected.includes("S40"), false);
   });
 
+  it("drops SPY and QQQ from ranked candidates", () => {
+    const selected = selectUniverseSymbols(
+      [
+        { symbol: "SPY", volume: 9_000_000, changePercent: 1 },
+        { symbol: "QQQ", volume: 8_000_000, changePercent: 1 },
+        { symbol: "NVDA", volume: 100, changePercent: 2 },
+      ],
+      10,
+    );
+    assert.equal(selected.includes("SPY"), false);
+    assert.equal(selected.includes("QQQ"), false);
+    assert.equal(selected[0], "NVDA");
+  });
+
   it("breaks volume ties with absolute momentum", () => {
     const selected = selectUniverseSymbols(
       [

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  applyGapDiscipline,
   atrPercent,
   catalystFromArticles,
   chasePenalty,
@@ -69,6 +70,52 @@ describe("candidate catalysts and penalties", () => {
     assert.deepEqual(none.catalysts, []);
   });
 
+  it("rejects a market roundup even when the source tags the symbol", () => {
+    const at = new Date("2026-12-07T14:00:00Z");
+    const roundup = catalystFromArticles(
+      [
+        {
+          headline:
+            "Dow, S&P 500, Nasdaq Futures Mixed After Trump Calls for a 'Giant' Fed Rate Cut",
+          publishedAt: "2026-12-07T13:00:00Z",
+          primarySymbol: "MOD",
+        },
+      ],
+      at,
+      { symbol: "MOD", companyName: "Modexus Solutions" },
+    );
+    assert.equal(roundup.catalystScore, 2);
+    assert.deepEqual(roundup.catalysts, []);
+
+    const tagged = catalystFromArticles(
+      [
+        {
+          headline: "Industrial supplier wins a multi-year contract",
+          publishedAt: "2026-12-07T13:00:00Z",
+          primarySymbol: "MOD",
+        },
+      ],
+      at,
+      { symbol: "MOD", companyName: "Modexus Solutions" },
+    );
+    assert.equal(tagged.catalystScore, 8);
+    assert.match(tagged.catalysts[0]!, /Industrial supplier/);
+
+    const otherPrimary = catalystFromArticles(
+      [
+        {
+          headline: "Industrial supplier wins a multi-year contract",
+          publishedAt: "2026-12-07T13:00:00Z",
+          primarySymbol: "AAPL",
+        },
+      ],
+      at,
+      { symbol: "MOD", companyName: "Modexus Solutions" },
+    );
+    assert.equal(otherPrimary.catalystScore, 2);
+    assert.deepEqual(otherPrimary.catalysts, []);
+  });
+
   it("penalizes an extended up move and blocks buy_watch", () => {
     assert.equal(extendedMovePercent({ premarketChangePercent: 3, sessionChangePercent: 9.2 }), 9.2);
     assert.equal(extendedMovePercent({ premarketChangePercent: -12, sessionChangePercent: 2 }), null);
@@ -129,6 +176,52 @@ describe("candidate catalysts and penalties", () => {
     );
     assert.equal(earningsRiskText(1), "Earnings in 1 day");
     assert.equal(earningsRiskText(2), "Earnings in 2 days");
+    assert.equal(
+      earningsRiskText(3, { date: "2026-12-10", time: "after_close" }),
+      "Earnings in 3 days (Dec 10, after close)",
+    );
+    assert.equal(
+      earningsRiskText(2, { date: "2026-12-09", time: "before_open" }),
+      "Earnings in 2 days (Dec 9, before open)",
+    );
+  });
+
+  it("caps a +9%, +16%, and +30% gap and avoids a -18% gap down", () => {
+    const move = (change: number) =>
+      applyGapDiscipline({
+        convictionScore: 80,
+        suggestedAction: "buy_watch",
+        setupType: "momentum",
+        premarketChangePercent: change,
+        sessionChangePercent: 0.4,
+      });
+
+    const nine = move(9);
+    const dropped = 80 - nine.convictionScore;
+    assert.ok(dropped >= 10 && dropped <= 20);
+    assert.notEqual(nine.suggestedAction, "buy_watch");
+    assert.equal(nine.setupType, "momentum");
+    assert.equal(extendedMoveRisk(9), "Extended move: +9.0% — chasing risk");
+
+    const sixteen = move(16);
+    assert.ok(sixteen.convictionScore <= 50);
+    assert.notEqual(sixteen.suggestedAction, "buy_watch");
+    assert.notEqual(sixteen.setupType, "gap_chase");
+
+    const thirty = move(30);
+    assert.ok(thirty.convictionScore <= 40);
+    assert.equal(thirty.suggestedAction, "avoid");
+    assert.equal(thirty.setupType, "gap_chase");
+
+    const down = move(-18);
+    assert.equal(down.suggestedAction, "avoid");
+    assert.equal(down.setupType, "avoid");
+
+    const ranked = [
+      { symbol: "MOD", convictionScore: thirty.convictionScore },
+      { symbol: "COST", convictionScore: 62 },
+    ].sort((left, right) => right.convictionScore - left.convictionScore);
+    assert.equal(ranked[0]?.symbol, "COST");
   });
 
   it("counts trading days and ignores weekends", () => {
@@ -139,24 +232,27 @@ describe("candidate catalysts and penalties", () => {
     assert.equal(tradingDaysUntil("2026-12-03", friday), null);
   });
 
-  it("scores falling premarket momentum below flat and a gap-up above it", () => {
-    const down = momentumScoreFromMoves({ sessionMove: -5.02 });
-    const up = momentumScoreFromMoves({ sessionMove: 3.7 });
-    assert.ok(down != null && down < 5);
-    assert.ok(up != null && up > 5);
+  it("scores a one-ATR drop near 0-2 and a 1% move off a saturated 10", () => {
+    const down = momentumScoreFromMoves({ sessionMove: -5.6, atrPct: 3 });
+    assert.ok(down != null && down <= 2);
+    const up = momentumScoreFromMoves({ sessionMove: 1, atrPct: 1.5 });
+    assert.ok(up != null && up > 5 && up < 8);
+    const oneAtr = momentumScoreFromMoves({ sessionMove: 2, atrPct: 2 });
+    assert.ok(oneAtr != null && oneAtr >= 7 && oneAtr <= 8);
     const stillDown = momentumScoreFromMoves({
       sessionMove: -5.02,
+      atrPct: 2,
       fiveDayReturn: 20,
       twentyDayReturn: 20,
     });
-    assert.ok(stillDown != null && stillDown < 5);
-    const blendedDown = momentumScoreFromMoves({
+    assert.ok(stillDown != null && stillDown <= 2);
+    const mildDown = momentumScoreFromMoves({
       sessionMove: -1,
+      atrPct: 2,
       fiveDayReturn: 30,
       twentyDayReturn: 30,
-      priceVsMa20: 30,
     });
-    assert.ok(blendedDown != null && blendedDown < 5);
+    assert.ok(mildDown != null && mildDown < 5);
     assert.equal(momentumScoreFromMoves({ sessionMove: null }), null);
     assert.equal(isGapDown({ usingPriorSession: false, premarketChangePercent: -5.02 }), true);
     assert.equal(isGapDown({ usingPriorSession: true, premarketChangePercent: -5.02 }), false);
