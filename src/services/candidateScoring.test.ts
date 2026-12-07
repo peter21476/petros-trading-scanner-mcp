@@ -5,6 +5,8 @@ import {
   atrPercent,
   catalystFromArticles,
   chasePenalty,
+  classifyCatalystSentiment,
+  earlySessionVolumeNote,
   earningsRiskText,
   extendedMovePercent,
   extendedMoveRisk,
@@ -15,6 +17,11 @@ import {
   volumeScoreTimeAdjusted,
 } from "./candidateScoring.js";
 import { stopsFromVolatility } from "./tradeAnalysis.js";
+import {
+  baselineFromPrint,
+  clearTrustedBaselines,
+  reviewDisplayedChange,
+} from "./quoteBaseline.js";
 import { tradingDaysUntil } from "../utils/marketSession.js";
 import type { OhlcvBar } from "../types/marketResearch.js";
 
@@ -187,6 +194,15 @@ describe("candidate catalysts and penalties", () => {
     );
     assert.equal(mild.catalystSentiment, "negative");
     assert.equal(mild.catalystScore, 2);
+
+    assert.equal(
+      classifyCatalystSentiment("MSFT Suffers Worst Week In Over 6 Years").sentiment,
+      "negative",
+    );
+    assert.equal(
+      classifyCatalystSentiment("IonQ Secures a Multi-Year Enterprise Contract").sentiment,
+      "positive",
+    );
   });
 
   it("penalizes an extended up move and blocks buy_watch", () => {
@@ -355,6 +371,114 @@ describe("candidate catalysts and penalties", () => {
       }),
       null,
     );
+    assert.equal(
+      volumeScoreTimeAdjusted({
+        printVolume: 2_000_000,
+        averageVolume: 12_000_000,
+        easternMinutes: 9 * 60 + 40,
+        session: "regular",
+      }),
+      null,
+    );
+    assert.equal(
+      earlySessionVolumeNote("regular", 9 * 60 + 40),
+      "Early session: volume ratio not meaningful",
+    );
+    assert.equal(earlySessionVolumeNote("regular", 10 * 60 + 5), null);
+    assert.equal(earlySessionVolumeNote("premarket", 8 * 60 + 32), null);
+    const later = volumeScoreTimeAdjusted({
+      printVolume: 2_000_000,
+      averageVolume: 12_000_000,
+      easternMinutes: 10 * 60 + 5,
+      session: "regular",
+    });
+    assert.ok(later != null);
+  });
+
+  it("flags a previous close that no longer matches the last trusted baseline", () => {
+    clearTrustedBaselines();
+    const premarket = reviewDisplayedChange({
+      symbol: "ANT",
+      current: baselineFromPrint({
+        source: "premarket",
+        price: 118.75,
+        changePercent: -5.75,
+        previousClose: 83,
+      }),
+      commit: true,
+    });
+    assert.equal(premarket.suspect, false);
+    assert.equal(premarket.baselines.length, 0);
+
+    const opened = reviewDisplayedChange({
+      symbol: "ANT",
+      current: baselineFromPrint({
+        source: "Finnhub",
+        price: 114.6,
+        changePercent: 38.07,
+        previousClose: 83,
+      }),
+      commit: true,
+    });
+    assert.equal(opened.suspect, true);
+    assert.equal(opened.baselines.length, 2);
+    assert.equal(opened.baselines[0]?.previousClose, 83);
+    assert.ok(Math.abs((opened.baselines[1]?.previousClose ?? 0) - 125.99) < 0.02);
+
+    const stillBad = reviewDisplayedChange({
+      symbol: "ANT",
+      current: baselineFromPrint({
+        source: "Finnhub",
+        price: 114.6,
+        changePercent: 38.07,
+        previousClose: 83,
+      }),
+      commit: true,
+    });
+    assert.equal(stillBad.suspect, true);
+
+    clearTrustedBaselines();
+    reviewDisplayedChange({
+      symbol: "ANT",
+      current: baselineFromPrint({
+        source: "premarket",
+        price: 118.75,
+        changePercent: -5.75,
+      }),
+      commit: true,
+    });
+    const realMove = reviewDisplayedChange({
+      symbol: "ANT",
+      current: baselineFromPrint({
+        source: "Nasdaq",
+        price: 140,
+        changePercent: 11.12,
+        previousClose: 125.99,
+      }),
+      commit: true,
+    });
+    assert.equal(realMove.suspect, false);
+
+    clearTrustedBaselines();
+    const secondSource = reviewDisplayedChange({
+      symbol: "ANT",
+      current: baselineFromPrint({
+        source: "Finnhub",
+        price: 114.6,
+        changePercent: 38.07,
+        previousClose: 83,
+      }),
+      alternate: baselineFromPrint({
+        source: "Nasdaq",
+        price: 114.6,
+        changePercent: -9.05,
+        previousClose: 126,
+      }),
+      commit: true,
+    });
+    assert.equal(secondSource.suspect, true);
+    assert.equal(secondSource.baselines[1]?.source, "Nasdaq");
+    clearTrustedBaselines();
   });
 
   it("sizes stops from each symbol's volatility inside 3–10%", () => {

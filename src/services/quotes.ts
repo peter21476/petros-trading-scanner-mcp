@@ -36,6 +36,7 @@ import {
   isPremarketInfoStatus,
   type PremarketQuoteBatch,
 } from "./premarketQuotes.js";
+import { baselineFromPrint, rememberAlternateBaseline } from "./quoteBaseline.js";
 
 const QUOTE_RETRY_DELAY_MS = 400;
 
@@ -272,6 +273,15 @@ function finvizSnapshotFromHomepage(
   };
 }
 
+/**
+ * Price and changePercent come from the preferred source and are not
+ * recomputed when the other source has a different previous close.
+ * Preference is Finnhub or Alpha Vantage, then Nasdaq, then any source
+ * other than Finviz. previousClose follows that same source, then the
+ * other source if the preferred one has none. During premarket, the live
+ * print and its change replace both. The losing source is kept as an
+ * alternate baseline so a later check can compare the two closes.
+ */
 function mergeQuote(
   primary: YahooQuote | undefined,
   fallback: YahooQuote | undefined,
@@ -329,7 +339,17 @@ function mergeQuote(
     fallback.providerTimestamps,
   );
 
-  return stampQuoteSourceQuality(
+  const otherLive = usePremarket && other.preMarketPrice != null && other.preMarketPrice > 0;
+  const alternate = baselineFromPrint({
+    source: other.source ?? null,
+    price: otherLive ? other.preMarketPrice : other.price,
+    changePercent: otherLive
+      ? (other.preMarketChangePercent ?? other.changePercent)
+      : other.changePercent,
+    previousClose: other.previousClose ?? null,
+  });
+
+  const merged = stampQuoteSourceQuality(
     finalizeQuote({
       symbol: chosen.symbol,
       price,
@@ -350,6 +370,8 @@ function mergeQuote(
       providerTimestamps,
     }),
   );
+  rememberAlternateBaseline(merged, alternate);
+  return merged;
 }
 
 async function fillPremarketQuotes(

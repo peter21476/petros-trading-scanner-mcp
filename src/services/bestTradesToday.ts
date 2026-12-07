@@ -11,6 +11,7 @@ import {
   applyGapDiscipline,
   catalystFromArticles,
   DEFENSIVE_SYMBOLS,
+  earlySessionVolumeNote,
   earningsRiskText,
   extendedMoveRisk,
   guardSuggestedAction,
@@ -21,6 +22,12 @@ import {
   volumeScoreTimeAdjusted,
   weakMarketRisk,
 } from "./candidateScoring.js";
+import {
+  alternateBaseline,
+  baselineFromPrint,
+  INCONSISTENT_PRICE_RISK,
+  reviewDisplayedChange,
+} from "./quoteBaseline.js";
 import {
   buildTradeSetup,
   classifyActionWindow,
@@ -474,6 +481,13 @@ function applyPrefetchedFacts(
 
 /** A later catalyst bump cannot undo a gap cap or turn a chase into buy_watch. */
 function tightenGapResult(result: BestTradeCandidate): void {
+  if (result.dataQuality === "suspect") {
+    result.convictionScore = Math.min(result.convictionScore, 40);
+    if (!result.risks.includes(INCONSISTENT_PRICE_RISK)) {
+      result.risks.unshift(INCONSISTENT_PRICE_RISK);
+    }
+    return;
+  }
   if (result.setupType === "gap_chase") {
     result.convictionScore = Math.min(result.convictionScore, 40);
     result.suggestedAction = "avoid";
@@ -613,6 +627,8 @@ function scoreCandidate(input: {
   articles: TickerNewsArticle[];
   earnings: UpcomingEarnings | null;
   facts?: FinvizQuoteFacts | null;
+  /** Compare this displayed change with the previous call and a second source. */
+  auditBaseline?: boolean;
 }): BestTradeCandidate | null {
   const setup = buildTradeSetup({
     symbolAnalysis: input.analysis,
@@ -693,14 +709,42 @@ function scoreCandidate(input: {
     weakMarket: weak,
     defensive,
   });
-  const disciplined = applyGapDiscipline({
-    convictionScore,
-    suggestedAction: preliminaryAction,
-    setupType: preliminarySetup,
-    premarketChangePercent,
-    sessionChangePercent,
-  });
-  convictionScore = disciplined.convictionScore;
+  const displayedFromPremarket =
+    !symbolIsPriorSession && input.analysis.signal.premarketChangePercent != null;
+  const baselineReview = input.auditBaseline
+    ? reviewDisplayedChange({
+        symbol: input.analysis.symbol,
+        current: baselineFromPrint({
+          source: displayedFromPremarket
+            ? "premarket"
+            : (input.analysis.quote?.source ?? null),
+          price: setup.currentPrice,
+          changePercent,
+          previousClose:
+            input.analysis.quote?.previousClose ?? input.analysis.signal.previousClose ?? null,
+        }),
+        alternate: alternateBaseline(input.analysis.quote),
+        commit: true,
+      })
+    : null;
+  const priceSuspect = baselineReview?.suspect === true;
+  const disciplined = priceSuspect
+    ? {
+        convictionScore,
+        suggestedAction: preliminaryAction,
+        setupType: preliminarySetup,
+        extendedMove: null,
+      }
+    : applyGapDiscipline({
+        convictionScore,
+        suggestedAction: preliminaryAction,
+        setupType: preliminarySetup,
+        premarketChangePercent,
+        sessionChangePercent,
+      });
+  convictionScore = priceSuspect
+    ? Math.min(disciplined.convictionScore, 40)
+    : disciplined.convictionScore;
   const setupType = disciplined.setupType;
   let suggestedAction = disciplined.suggestedAction;
   if (symbolIsPriorSession && suggestedAction === "buy_watch") {
@@ -708,6 +752,9 @@ function scoreCandidate(input: {
   }
 
   const priorityRisks: string[] = [];
+  if (priceSuspect) {
+    priorityRisks.push(INCONSISTENT_PRICE_RISK);
+  }
   if (disciplined.extendedMove != null) {
     priorityRisks.push(extendedMoveRisk(disciplined.extendedMove));
   }
@@ -744,6 +791,8 @@ function scoreCandidate(input: {
     catalystSentiment: news.catalystSentiment,
     catalystSource: news.catalystSource,
     earningsWithin3Days: earningsSoon,
+    ...(priceSuspect ? { dataQuality: "suspect" as const } : {}),
+    volumeScoreNote: earlySessionVolumeNote(detectMarketSession(), getEasternClock(new Date()).minutes),
     scoreInputs: {
       changePct: changePercent,
       atrPct: input.facts?.atrPercent ?? null,
@@ -888,6 +937,7 @@ function scoreSymbolList(input: {
   newsBySymbol: Map<string, TickerNewsArticle[]>;
   earningsBySymbol: Map<string, UpcomingEarnings>;
   facts: Map<string, FinvizQuoteFacts>;
+  auditBaseline?: boolean;
 }): BestTradeCandidate[] {
   const scored: BestTradeCandidate[] = [];
   for (const symbol of input.symbols) {
@@ -905,6 +955,7 @@ function scoreSymbolList(input: {
       articles: input.newsBySymbol.get(symbol) ?? [],
       earnings: input.earningsBySymbol.get(symbol) ?? null,
       facts: input.facts.get(symbol) ?? null,
+      auditBaseline: input.auditBaseline,
     });
     if (candidate) {
       scored.push(candidate);
@@ -1114,6 +1165,7 @@ export async function getBestTradesToday(input: {
       newsBySymbol,
       earningsBySymbol: earningsBySymbolMap,
       facts: volatilityTimed.value,
+      auditBaseline: true,
     });
     applyPrefetchedFacts(scored, volatilityTimed.value);
     scored.sort((left, right) => {

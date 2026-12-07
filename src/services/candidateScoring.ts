@@ -142,17 +142,50 @@ const SEVERE_NEGATIVE_PHRASES = [
   "probe",
   "lawsuit",
 ];
-const MILD_NEGATIVE_PHRASES = ["downgrade", "miss", "cut"];
-const POSITIVE_PHRASES = ["upgrade", "beat", "wins", "contract", "approval"];
+const MILD_NEGATIVE_PHRASES = [
+  "downgrade",
+  "miss",
+  "cut",
+  "cuts",
+  "worst week",
+  "slump",
+  "plunge",
+  "selloff",
+  "sell-off",
+  "tumble",
+  "slides",
+  "crash",
+  "warning",
+  "recall",
+  "short report",
+  "falls",
+  "drops",
+];
+const POSITIVE_PHRASES = [
+  "upgrade",
+  "beat",
+  "wins",
+  "contract",
+  "approval",
+  "jumps",
+  "surges",
+  "soars",
+  "record",
+  "raises guidance",
+  "tops estimates",
+];
 
 export type CatalystSentiment = "positive" | "neutral" | "negative";
 
 /**
  * Long-setup catalyst tone from the title alone.
- * Positive (upgrade, beat, wins, contract, approval) scores 8.
+ * Positive (upgrade, beat, wins, contract, approval, jumps, surges, soars,
+ * record, raises guidance, tops estimates) scores 8.
  * Neutral scores 5.
  * A severe negative phrase (investigation, probe, lawsuit, filing delay,
- * credit tightens) scores 1. A milder one (downgrade, miss, cut) scores 2.
+ * credit tightens) scores 1. A milder one (downgrade, miss, cut, cuts,
+ * worst week, slump, plunge, selloff, crash, warning, recall, short report,
+ * falls, drops) scores 2.
  * Any negative phrase wins over a positive one.
  */
 export function classifyCatalystSentiment(headline: string): {
@@ -319,9 +352,26 @@ export function liquidityScoreFromAverage(input: {
  * volumeScore compares the current print with the slice of average daily
  * volume expected by this clock time. Premarket (4:00–9:30 ET) is about 8%
  * of the daily average by the open, scaled by how much of that window has
- * elapsed. A ratio of 1 scores 5. Missing average volume or print volume
- * is null, not zero.
+ * elapsed. The first 30 minutes of the regular session are too thin for a
+ * ratio, so the score is null there. A ratio of 1 scores 5. Missing average
+ * volume or print volume is null, not zero.
  */
+export const EARLY_SESSION_VOLUME_NOTE = "Early session: volume ratio not meaningful";
+
+export function earlySessionVolumeNote(
+  session: MarketSession,
+  easternMinutes: number,
+): string | null {
+  if (session !== "regular") {
+    return null;
+  }
+  const elapsed = easternMinutes - (9 * 60 + 30);
+  if (elapsed >= 0 && elapsed < 30) {
+    return EARLY_SESSION_VOLUME_NOTE;
+  }
+  return null;
+}
+
 export function volumeScoreTimeAdjusted(input: {
   printVolume: number | null;
   averageVolume: number | null;
@@ -329,6 +379,9 @@ export function volumeScoreTimeAdjusted(input: {
   easternMinutes: number;
   session: MarketSession;
 }): number | null {
+  if (earlySessionVolumeNote(input.session, input.easternMinutes)) {
+    return null;
+  }
   const print = input.printVolume;
   const average = input.averageVolume;
   if (

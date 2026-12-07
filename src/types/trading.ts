@@ -118,6 +118,13 @@ export interface BestTradeCandidate {
   /** True when the earnings calendar has this symbol within 3 trading days. */
   earningsWithin3Days?: boolean;
   scoreInputs?: ScoreInputs;
+  /**
+   * Set when the displayed change disagrees by more than 15 points with the
+   * previous call or with a second source. Gap-chase rules are skipped.
+   */
+  dataQuality?: "suspect";
+  /** Set when volumeScore is null because the regular session just opened. */
+  volumeScoreNote?: string | null;
   risks: string[];
   whyThisTrade: string;
   invalidationConditions: string[];
