@@ -26,6 +26,7 @@ import {
   baselineFromPrint,
   INCONSISTENT_PRICE_RISK,
   listedWithinDays,
+  previousSessionClose,
   rememberedSourceCloses,
   rememberTrustedBaseline,
   reviewDisplayedChange,
@@ -43,6 +44,8 @@ import {
 } from "./tradeAnalysis.js";
 import { getTickerNews } from "./tickerNews.js";
 import { loadTradingContext } from "./tradingContext.js";
+import { fetchFinnhubCandles } from "./finnhubCandles.js";
+import { fetchYahooDailyBars } from "./yahooChart.js";
 import { getPremarketQuotes, type PremarketQuoteBatch } from "./premarketQuotes.js";
 import { scoreWatchlistSymbol } from "./scoring.js";
 import { isLeveragedEtf } from "./scoring.js";
@@ -82,6 +85,9 @@ const NEWS_TIMEOUT_MS = 1_500;
 const NEWS_BATCH_DEADLINE_MS = 3_000;
 const FACTS_TIMEOUT_MS = 2_000;
 const FACTS_DEADLINE_MS = 3_000;
+const DAILY_BAR_TIMEOUT_MS = 2_000;
+const DAILY_BAR_DEADLINE_MS = 3_500;
+const DAILY_BAR_CONCURRENCY = 12;
 const TIME_BUDGET_MS = 20_000;
 const QUOTE_CONCURRENCY = 8;
 const QUOTE_TIMEOUT_MS = 5_000;
@@ -412,6 +418,46 @@ async function earningsBySymbol(symbols: string[]): Promise<Map<string, Upcoming
   return days;
 }
 
+const dailyCloseCache = new Map<string, { dateKey: string; close: number }>();
+
+async function fetchSymbolPreviousClose(symbol: string, now: Date): Promise<number | null> {
+  const todayKey = getEasternClock(now).dateKey;
+  const cached = dailyCloseCache.get(symbol);
+  if (cached?.dateKey === todayKey) {
+    return cached.close;
+  }
+  const finnhub = await fetchFinnhubCandles(symbol, "1mo", "1d");
+  let close = previousSessionClose(finnhub.bars, now);
+  if (close == null && !isYahooRateLimited()) {
+    const yahoo = await fetchYahooDailyBars(symbol, "1mo");
+    close = previousSessionClose(yahoo.bars, now);
+  }
+  if (close != null) {
+    dailyCloseCache.set(symbol, { dateKey: todayKey, close });
+  }
+  return close;
+}
+
+/** Previous regular-session close from the daily bars the volatility stage loads. */
+async function loadDailyBarCloses(symbols: string[]): Promise<Map<string, number>> {
+  const closes = new Map<string, number>();
+  const deadline = Date.now() + DAILY_BAR_DEADLINE_MS;
+  const now = new Date();
+  await Promise.race([
+    mapWithConcurrency(symbols, DAILY_BAR_CONCURRENCY, async (symbol) => {
+      if (Date.now() >= deadline) {
+        return;
+      }
+      const close = await withTimeout(fetchSymbolPreviousClose(symbol, now), DAILY_BAR_TIMEOUT_MS);
+      if (close != null) {
+        closes.set(symbol, close);
+      }
+    }),
+    new Promise((resolve) => setTimeout(resolve, DAILY_BAR_DEADLINE_MS)),
+  ]);
+  return closes;
+}
+
 async function loadQuoteFacts(symbols: string[]): Promise<Map<string, FinvizQuoteFacts>> {
   const facts = new Map<string, FinvizQuoteFacts>();
   const deadline = Date.now() + FACTS_DEADLINE_MS;
@@ -649,6 +695,8 @@ function scoreCandidate(input: {
   articles: TickerNewsArticle[];
   earnings: UpcomingEarnings | null;
   facts?: FinvizQuoteFacts | null;
+  /** Close of the last completed daily bar. Null when those bars were unavailable. */
+  dailyBarClose?: number | null;
   /** Compare this displayed change with the previous call and a second source. */
   auditBaseline?: boolean;
 }): BestTradeCandidate | null {
@@ -701,6 +749,7 @@ function scoreCandidate(input: {
       candidates: closes,
       referenceChangePercent: referenceChange,
       recentListing,
+      dailyBarClose: input.dailyBarClose,
     });
     listingApplied = true;
     baselineQuality = chosen.dataQuality;
@@ -1023,6 +1072,7 @@ function scoreSymbolList(input: {
   newsBySymbol: Map<string, TickerNewsArticle[]>;
   earningsBySymbol: Map<string, UpcomingEarnings>;
   facts: Map<string, FinvizQuoteFacts>;
+  dailyCloses?: Map<string, number>;
   auditBaseline?: boolean;
 }): BestTradeCandidate[] {
   const scored: BestTradeCandidate[] = [];
@@ -1041,6 +1091,7 @@ function scoreSymbolList(input: {
       articles: input.newsBySymbol.get(symbol) ?? [],
       earnings: input.earningsBySymbol.get(symbol) ?? null,
       facts: input.facts.get(symbol) ?? null,
+      dailyBarClose: input.dailyCloses?.get(symbol) ?? null,
       auditBaseline: input.auditBaseline,
     });
     if (candidate) {
@@ -1134,8 +1185,12 @@ export async function getBestTradesToday(input: {
       loadCandidateNews(symbols),
       earningsBySymbol(symbols),
     ]).then((value) => ({ value, durationMs: Date.now() - newsStarted }));
-    const volatilityPromise = loadQuoteFacts(symbols).then((value) => ({
-      value,
+    const volatilityPromise = Promise.all([
+      loadQuoteFacts(symbols),
+      loadDailyBarCloses(symbols),
+    ]).then(([facts, dailyCloses]) => ({
+      facts,
+      dailyCloses,
       durationMs: Date.now() - volatilityStarted,
     }));
     const contextTimed = await contextPromise;
@@ -1250,10 +1305,11 @@ export async function getBestTradesToday(input: {
       heldSymbols,
       newsBySymbol,
       earningsBySymbol: earningsBySymbolMap,
-      facts: volatilityTimed.value,
+      facts: volatilityTimed.facts,
+      dailyCloses: volatilityTimed.dailyCloses,
       auditBaseline: true,
     });
-    applyPrefetchedFacts(scored, volatilityTimed.value);
+    applyPrefetchedFacts(scored, volatilityTimed.facts);
     scored.sort((left, right) => {
       if (premarketPass && left.usingPriorSession !== right.usingPriorSession) {
         return left.usingPriorSession ? 1 : -1;

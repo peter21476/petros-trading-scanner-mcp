@@ -22,6 +22,7 @@ import {
   baselineFromPrint,
   chooseListingBaseline,
   clearTrustedBaselines,
+  previousSessionClose,
   selectPriceBaseline,
   listedWithinDays,
   reviewDisplayedChange,
@@ -516,6 +517,7 @@ describe("candidate catalysts and penalties", () => {
         { source: "Finnhub", price: 114.6, previousClose: 80.42, changePercent: 42.5 },
         { source: "premarket", price: 118.75, previousClose: 125.99, changePercent: -5.75 },
       ],
+      dailyBarClose: 125.99,
     });
     assert.equal(chosen.applied, true);
     assert.equal(chosen.previousClose, 125.99);
@@ -542,6 +544,7 @@ describe("candidate catalysts and penalties", () => {
       candidates: { finnhub: 83.2, nasdaq: 126 },
       referenceChangePercent: -5.75,
       recentListing: true,
+      dailyBarClose: 126,
     });
     assert.equal(agreed.dataQuality, "ok");
     assert.equal(agreed.previousClose, 126);
@@ -559,6 +562,61 @@ describe("candidate catalysts and penalties", () => {
     assert.equal(disagreed.momentumScore, null);
     assert.match(disagreed.dataQualityReason ?? "", /finnhub/i);
     assert.match(disagreed.dataQualityReason ?? "", /yahoo/i);
+  });
+
+  it("uses the daily bar close and drops a quote close more than 10% away", () => {
+    const agreed = selectPriceBaseline({
+      symbol: "ANT",
+      price: 117.05,
+      candidates: { finnhub: 83, nasdaq: 126 },
+      referenceChangePercent: null,
+      dailyBarClose: 126,
+    });
+    assert.equal(agreed.dataQuality, "ok");
+    assert.equal(agreed.previousClose, 126);
+    assert.equal(agreed.dataQualityReason, null);
+    assert.ok(agreed.changePercent != null && Math.abs(agreed.changePercent - -7.1) < 0.05);
+
+    const missingBar = selectPriceBaseline({
+      symbol: "ANT",
+      price: 117.05,
+      candidates: { finnhub: 83, nasdaq: 126 },
+      referenceChangePercent: null,
+      dailyBarClose: null,
+    });
+    assert.equal(missingBar.dataQuality, "suspect");
+    assert.equal(missingBar.changePercent, null);
+    assert.equal(missingBar.momentumScore, null);
+    assert.match(missingBar.dataQualityReason ?? "", /finnhub/i);
+    assert.match(missingBar.dataQualityReason ?? "", /nasdaq/i);
+
+    const extreme = selectPriceBaseline({
+      symbol: "ANT",
+      price: 117.05,
+      candidates: { finnhub: 83, nasdaq: 83 },
+      referenceChangePercent: null,
+      dailyBarClose: 83,
+    });
+    assert.equal(extreme.dataQuality, "suspect");
+    assert.equal(extreme.changePercent, null);
+    assert.equal(extreme.momentumScore, null);
+
+    const sessionClose = previousSessionClose(
+      [
+        { date: "2026-12-04T21:00:00.000Z", close: 126 },
+        { date: "2026-12-07T15:00:00.000Z", close: 117.05 },
+      ],
+      new Date("2026-12-07T15:20:00.000Z"),
+    );
+    assert.equal(sessionClose, 126);
+    const midnightStamp = previousSessionClose(
+      [
+        { date: "2026-12-04T00:00:00.000Z", close: 126 },
+        { date: "2026-12-07T00:00:00.000Z", close: 117.05 },
+      ],
+      new Date("2026-12-07T15:20:00.000Z"),
+    );
+    assert.equal(midnightStamp, 126);
   });
 
   it("sizes stops from each symbol's volatility inside 3–10%", () => {

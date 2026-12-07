@@ -1,5 +1,6 @@
 import type { YahooQuote } from "../types/market.js";
 import { logger } from "../utils/logger.js";
+import { getEasternDateKey } from "../utils/marketSession.js";
 
 /** Absolute difference in percentage points that marks a baseline disagreement. */
 export const CHANGE_DISAGREEMENT_POINTS = 15;
@@ -51,6 +52,12 @@ export function listedWithinDays(
 
 export const LISTING_AGREEMENT_POINTS = 25;
 
+/** Previous closes farther apart than this fraction of the larger close disagree. */
+const CLOSE_DISAGREEMENT_RATIO = 0.1;
+
+/** A daily-bar move beyond this percent is not scored. */
+const EXTREME_MOVE_PERCENT = 40;
+
 export interface PriceBaselineDecision {
   dataQuality: "ok" | "suspect";
   dataQualityReason: string | null;
@@ -97,11 +104,66 @@ function describeCloses(rows: CloseCandidate[]): string {
     .join("; ");
 }
 
+function closesDiffer(left: number, right: number): boolean {
+  const basis = Math.max(Math.abs(left), Math.abs(right));
+  if (!(basis > 0)) {
+    return false;
+  }
+  return Math.abs(left - right) / basis > CLOSE_DISAGREEMENT_RATIO;
+}
+
+function anyClosesDisagree(closes: number[]): boolean {
+  for (let left = 0; left < closes.length; left += 1) {
+    for (let right = left + 1; right < closes.length; right += 1) {
+      if (closesDiffer(closes[left]!, closes[right]!)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Pick the previous close whose move at the live price is closest to the
- * previous scanner call. A candidate set is suspect when nothing is within
- * 25 points of that call, or, with no prior call, the implied changes spread
- * by more than 15 points. Recent listings drop an IPO or offer price first.
+ * Trading date of a daily bar. A midnight-UTC stamp is that UTC date, not
+ * the previous Eastern evening. Any later stamp uses the Eastern date.
+ */
+function barSessionDateKey(parsed: Date): string {
+  const eastern = getEasternDateKey(parsed);
+  const utc = parsed.toISOString().slice(0, 10);
+  return utc > eastern ? utc : eastern;
+}
+
+/**
+ * Close of the last daily bar from a completed session before today's
+ * Eastern date. Today's bar is still forming and is not a previous close.
+ */
+export function previousSessionClose(
+  bars: Array<{ date: string; close: number }>,
+  now: Date = new Date(),
+): number | null {
+  const todayKey = getEasternDateKey(now);
+  let bestTime = Number.NEGATIVE_INFINITY;
+  let bestClose: number | null = null;
+  for (const bar of bars) {
+    if (!(bar.close > 0) || !bar.date) {
+      continue;
+    }
+    const parsed = new Date(bar.date);
+    const time = parsed.getTime();
+    if (!Number.isFinite(time) || barSessionDateKey(parsed) >= todayKey || time < bestTime) {
+      continue;
+    }
+    bestTime = time;
+    bestClose = bar.close;
+  }
+  return bestClose;
+}
+
+/**
+ * The daily bar from the previous regular session is the previous close.
+ * Quote closes more than 10% away from it are discarded and cannot set the
+ * baseline. With no daily bar, quote closes that disagree by more than 10%
+ * are suspect. A daily-bar move beyond 40% is not scored.
  */
 export function selectPriceBaseline(input: {
   symbol: string;
@@ -110,6 +172,8 @@ export function selectPriceBaseline(input: {
   candidates: Record<string, number | null | undefined>;
   referenceChangePercent: number | null;
   recentListing?: boolean;
+  /** Last completed daily bar close. Null when bars were unavailable. */
+  dailyBarClose?: number | null;
 }): PriceBaselineDecision {
   const rows: CloseCandidate[] = [];
   for (const [source, previousClose] of Object.entries(input.candidates)) {
@@ -148,6 +212,46 @@ export function selectPriceBaseline(input: {
       momentumScore: null,
     };
   };
+
+  const dailyBarClose = input.dailyBarClose;
+  if (dailyBarClose != null && dailyBarClose > 0) {
+    const kept: CloseCandidate[] = [];
+    for (const row of rows) {
+      if (!closesDiffer(row.previousClose, dailyBarClose)) {
+        kept.push(row);
+        continue;
+      }
+      logger.info("[quotes] discarded previous close", {
+        symbol: input.symbol.toUpperCase(),
+        source: row.source,
+        value: row.previousClose,
+        dailyBarClose,
+      });
+    }
+    const implied = impliedChangePercent(input.price, dailyBarClose);
+    if (implied == null) {
+      return logSuspect("Daily bar close was available but the live price was not");
+    }
+    const extreme = Math.abs(implied) > EXTREME_MOVE_PERCENT;
+    const remainingDisagree = anyClosesDisagree(kept.map((row) => row.previousClose));
+    if (extreme || remainingDisagree) {
+      const reason = extreme
+        ? `Daily bar close ${dailyBarClose} implies ${implied >= 0 ? "+" : ""}${implied.toFixed(2)}%, above ${EXTREME_MOVE_PERCENT}%`
+        : `Previous closes disagree by more than 10%: ${describeCloses(kept)}`;
+      return logSuspect(reason);
+    }
+    return {
+      dataQuality: "ok",
+      dataQualityReason: null,
+      changePercent: implied,
+      previousClose: dailyBarClose,
+      source: "daily-bar",
+    };
+  }
+
+  if (anyClosesDisagree(rows.map((row) => row.previousClose))) {
+    return logSuspect(`Previous closes disagree by more than 10%: ${describeCloses(rows)}`);
+  }
 
   if (usable.length === 0) {
     return logSuspect(
@@ -224,6 +328,7 @@ export function chooseListingBaseline(input: {
   livePrice: number | null;
   previousCall: ChangeBaseline | null;
   candidates: ChangeBaseline[];
+  dailyBarClose?: number | null;
 }): {
   applied: boolean;
   changePercent: number | null;
@@ -246,6 +351,7 @@ export function chooseListingBaseline(input: {
     candidates,
     referenceChangePercent: input.previousCall?.changePercent ?? null,
     recentListing: true,
+    dailyBarClose: input.dailyBarClose,
   });
   return {
     applied: decision.dataQuality === "suspect" || decision.changePercent != null,
