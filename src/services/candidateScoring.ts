@@ -45,13 +45,61 @@ function formatAge(hours: number): string {
   return `${Math.round(hours / 24)}d ago`;
 }
 
+const GENERIC_COMPANY_WORDS = new Set([
+  "inc",
+  "corp",
+  "corporation",
+  "ltd",
+  "llc",
+  "plc",
+  "company",
+  "holdings",
+  "group",
+  "class",
+  "common",
+  "stock",
+  "the",
+]);
+
+export function companyNameToken(companyName: string | null | undefined): string | null {
+  if (!companyName) {
+    return null;
+  }
+  const token = companyName
+    .replace(/[,.]/g, " ")
+    .split(/\s+/)
+    .find((word) => word.length >= 4 && !GENERIC_COMPANY_WORDS.has(word.toLowerCase()));
+  return token ?? null;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** A headline counts only when the title names the ticker or the company. */
+export function headlineMatchesSymbol(
+  headline: string,
+  symbol: string,
+  companyName?: string | null,
+): boolean {
+  if (symbol.length >= 2 && new RegExp(`\\b${escapeRegExp(symbol)}\\b`, "i").test(headline)) {
+    return true;
+  }
+  const token = companyNameToken(companyName);
+  if (!token) {
+    return false;
+  }
+  return new RegExp(`\\b${escapeRegExp(token)}\\b`, "i").test(headline);
+}
+
 /**
- * Catalyst text is the newest real headline and its age.
- * No articles means a low score and an empty list.
+ * Catalyst text is the newest relevant headline and its age.
+ * No matching article means a low score and an empty list.
  */
 export function catalystFromArticles(
   articles: Array<{ headline: string; publishedAt: string }>,
   now = new Date(),
+  subject?: { symbol: string; companyName?: string | null },
 ): { catalystScore: number; catalysts: string[] } {
   const dated = articles
     .map((article) => ({
@@ -60,7 +108,11 @@ export function catalystFromArticles(
     }))
     .filter(
       (article): article is { headline: string; hours: number } =>
-        article.headline.length > 0 && article.hours != null && article.hours >= 0,
+        article.headline.length > 0 &&
+        article.hours != null &&
+        article.hours >= 0 &&
+        (subject == null ||
+          headlineMatchesSymbol(article.headline, subject.symbol, subject.companyName)),
     )
     .sort((left, right) => left.hours - right.hours);
 

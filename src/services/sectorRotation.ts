@@ -1,4 +1,4 @@
-import { CACHE_TTL, getCachedWithMeta } from "./cache.js";
+import { CACHE_TTL, DEGRADED_CACHE_TTL_MS, getCachedWithMeta } from "./cache.js";
 import { fetchYahooChart } from "./yahooChart.js";
 import { fetchQuotes } from "./quotes.js";
 import { mapWithConcurrency } from "../utils/asyncPool.js";
@@ -497,6 +497,10 @@ export async function getSectorRotation(): Promise<SectorRotationResponse> {
         usingPriorSession,
         ...theme,
       };
+    },
+    {
+      ttlForValue: (value) =>
+        value.usingPriorSession ? DEGRADED_CACHE_TTL_MS : CACHE_TTL.MARKET_DATA_MS,
     },
   );
 

@@ -55,6 +55,19 @@ describe("getPremarketQuotes", () => {
     assert.equal(batch.cacheMisses, 6);
   });
 
+  it("does not cache a failed lookup", async () => {
+    clearPremarketQuoteCache();
+    let calls = 0;
+    const fetchQuote = async (): Promise<YahooQuote | null> => {
+      calls += 1;
+      return null;
+    };
+    const limits = { deadlineMs: 400, timeoutMs: 200, concurrency: 1 };
+    await getPremarketQuotes(["AVGO"], fetchQuote, limits);
+    await getPremarketQuotes(["AVGO"], fetchQuote, limits);
+    assert.equal(calls, 2);
+  });
+
   it("keeps a premarket info print and drops a regular-session print", () => {
     const premarket = infoToPremarketQuote("AVGO", {
       data: {
@@ -82,5 +95,27 @@ describe("getPremarketQuotes", () => {
       }),
       null,
     );
+
+    const globalSession = infoToPremarketQuote("NVDA", {
+      data: {
+        symbol: "NVDA",
+        companyName: "NVIDIA Corporation",
+        marketStatus: "Global Trading Session",
+        primaryData: {
+          lastSalePrice: "$130.94",
+          netChange: "-7.87",
+          percentageChange: "-5.67%",
+          lastTradeTimestamp: "Dec 7, 2026 8:14 AM ET",
+        },
+        secondaryData: {
+          lastSalePrice: "$138.63",
+          percentageChange: "-7.93%",
+          lastTradeTimestamp: "Closed at Dec 4, 2026 4:00 PM ET",
+        },
+      },
+    });
+    assert.equal(globalSession?.preMarketPrice, 130.94);
+    assert.equal(globalSession?.preMarketChangePercent, -5.67);
+    assert.equal(globalSession?.previousClose, 138.63);
   });
 });

@@ -33,6 +33,7 @@ import { mapWithConcurrency } from "../utils/asyncPool.js";
 import { logger } from "../utils/logger.js";
 import {
   getPremarketQuotes,
+  isPremarketInfoStatus,
   type PremarketQuoteBatch,
 } from "./premarketQuotes.js";
 
@@ -134,9 +135,9 @@ async function fetchNasdaqQuote(
   const changePercent = parsePercent(primary.percentageChange);
   const change = signedChange(primary.netChange);
   const volume = parseVolume(primary.volume ?? null);
-  const status = (data?.data?.marketStatus ?? "").toLowerCase();
-  const isPremarket = status.includes("pre");
-  const isAfterHours = status.includes("after");
+  const status = data?.data?.marketStatus ?? "";
+  const isPremarket = isPremarketInfoStatus(status);
+  const isAfterHours = status.toLowerCase().includes("after");
   const secondaryPrice = parseNumber(secondary?.lastSalePrice);
   const secondaryPercent = parsePercent(secondary?.percentageChange);
   const previousClose =
@@ -507,7 +508,14 @@ async function coverPremarketSymbols(
   const covered = new Set(batch.requested);
   const extras = missing.filter((symbol) => !covered.has(symbol));
   if (extras.length === 0) {
-    return batch;
+    return {
+      quotes: batch.quotes,
+      requested: batch.requested,
+      cacheHits: batch.requested.length,
+      cacheMisses: 0,
+      missing: batch.missing,
+      durationMs: 0,
+    };
   }
   const more = await getPremarketQuotes(extras);
   const quotes = new Map(batch.quotes);

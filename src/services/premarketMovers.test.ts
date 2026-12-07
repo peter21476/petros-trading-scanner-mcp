@@ -74,6 +74,18 @@ describe("MarketWatch premarket parser", () => {
     );
   });
 
+  it("reads a symbol stored in the row header instead of a data cell", () => {
+    const rowHeader = `<tr><th scope="row"><a href="/investing/stock/nvda">NVDA</a></th><td>NVIDIA Corp.</td><td>$131.15</td><td>20.31M</td><td>-7.66</td><td>-5.52%</td></tr>`;
+    const parsed = parseMarketWatchPremarketHtml(
+      `<div><section><h4>Most Active</h4></section><table><thead><tr><th>Symbol</th><th>Company Name</th><th>Price</th><th>Volume</th><th>Chg</th><th>Chg %</th></tr></thead><tbody>${rowHeader}</tbody></table></div>`,
+    );
+    assert.equal(parsed.mostActive[0]?.symbol, "NVDA");
+    assert.equal(parsed.mostActive[0]?.name, "NVIDIA Corp.");
+    assert.equal(parsed.mostActive[0]?.price, 131.15);
+    assert.equal(parsed.mostActive[0]?.change, -7.66);
+    assert.equal(parsed.mostActive[0]?.changePercent, -5.52);
+  });
+
   it("drops illiquid and extreme rows and keeps the three lists distinct", () => {
     const filtered = applyPremarketFilters(parseMarketWatchPremarketHtml(html), 20);
     assert.equal(filtered.leaders.some((item) => item.symbol === "NVR"), false);

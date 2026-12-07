@@ -12,7 +12,8 @@ import {
   computeWatchlistConfidence,
   countBySourceQuality,
 } from "../utils/quoteConfidence.js";
-import { CACHE_TTL, getCached } from "./cache.js";
+import { CACHE_TTL, DEGRADED_CACHE_TTL_MS, getCached } from "./cache.js";
+import { getPremarketQuotes } from "./premarketQuotes.js";
 import {
   fetchFinvizEarnings,
   fetchFinvizHomepage,
@@ -23,9 +24,7 @@ import { flagStaleFutures } from "../utils/futuresStale.js";
 import {
   applyPremarketFilters,
   fetchMarketWatchPremarket,
-  finvizMoversToPremarket,
   premarketSourceIsValid,
-  snapshotToMover,
 } from "./marketwatch.js";
 import {
   buildPortfolioNotes,
@@ -57,11 +56,14 @@ import {
   type MarketBreadthResponse,
   type NewsItem,
   type PositionReviewResponse,
+  type MoverStock,
   type PremarketMoversResponse,
   type SemiconductorStrengthResponse,
+  type YahooQuote,
   type WatchlistSignalsResponse,
 } from "../types/market.js";
 import { enrichHeadline } from "../utils/newsAnalysis.js";
+import { logger } from "../utils/logger.js";
 import type { FinvizHomepageData } from "../types/market.js";
 
 import type { SemiconductorStrength } from "./scoring.js";
@@ -170,6 +172,11 @@ export async function getSemiconductorStrength(): Promise<SemiconductorStrengthR
       sources.size > 0 ? [...sources].join(" + ") : "Finviz",
       warnings,
     );
+  }, {
+    ttlForValue: (value) =>
+      value.sessionLabel === "prior-session close"
+        ? DEGRADED_CACHE_TTL_MS
+        : CACHE_TTL.MARKET_DATA_MS,
   });
 }
 
@@ -303,9 +310,85 @@ async function regularSessionMovers(limit: number): Promise<PremarketMoversRespo
   return emptyMovers("unavailable", warnings, "regular");
 }
 
+function quoteToMover(row: MoverStock, quote: YahooQuote | undefined): MoverStock | null {
+  if (quote?.preMarketPrice == null || quote.preMarketChangePercent == null) {
+    return null;
+  }
+  return {
+    symbol: row.symbol.toUpperCase(),
+    name: quote.shortName ?? row.name,
+    price: quote.preMarketPrice,
+    volume: quote.volume,
+    change: quote.change,
+    changePercent: quote.preMarketChangePercent,
+  };
+}
+
+async function moversFromPremarketQuotes(
+  limit: number,
+  warnings: string[],
+): Promise<PremarketMoversResponse | null> {
+  const screener = await fetchFinvizScreenerLists();
+  warnings.push(...screener.warnings);
+  const symbols = [
+    ...new Set(
+      [...screener.leaders, ...screener.laggards, ...screener.mostActive].map((row) =>
+        row.symbol.toUpperCase(),
+      ),
+    ),
+  ];
+  logger.info("[premarket] screener symbols", {
+    leaders: screener.leaders.length,
+    laggards: screener.laggards.length,
+    mostActive: screener.mostActive.length,
+  });
+  if (symbols.length === 0) {
+    warnings.push("Finviz screener returned no symbols to price in the premarket.");
+    return null;
+  }
+
+  const batch = await getPremarketQuotes(symbols);
+  const fill = (rows: MoverStock[]): MoverStock[] =>
+    rows.flatMap((row) => {
+      const mover = quoteToMover(row, batch.quotes.get(row.symbol.toUpperCase()));
+      return mover ? [mover] : [];
+    });
+  const sections = {
+    leaders: fill(screener.leaders),
+    laggards: fill(screener.laggards),
+    mostActive: fill(screener.mostActive),
+  };
+  logger.info("[premarket] quote helper lists", {
+    requested: symbols.length,
+    resolved: batch.quotes.size,
+    leaders: sections.leaders.length,
+    laggards: sections.laggards.length,
+    mostActive: sections.mostActive.length,
+  });
+  const built = premarketFromSections(
+    sections,
+    limit,
+    "Nasdaq premarket quotes",
+    warnings,
+    "premarket",
+  );
+  if (!built) {
+    warnings.push(
+      `Premarket quote helper priced ${batch.quotes.size} of ${symbols.length} Finviz screener symbols, but the lists still failed validation (need 5 priced rows in each list).`,
+    );
+  }
+  return built;
+}
+
 async function premarketSessionMovers(limit: number): Promise<PremarketMoversResponse> {
   const warnings: string[] = [];
   const marketWatch = await fetchMarketWatchPremarket(limit);
+  logger.info("[premarket] marketwatch raw", {
+    leaders: marketWatch.leaders.length,
+    laggards: marketWatch.laggards.length,
+    mostActive: marketWatch.mostActive.length,
+    warning: marketWatch.warning ?? null,
+  });
 
   if (marketWatch.warning) {
     warnings.push(marketWatch.warning);
@@ -323,43 +406,30 @@ async function premarketSessionMovers(limit: number): Promise<PremarketMoversRes
   }
 
   warnings.push(
-    "MarketWatch premarket data failed validation (identical lists, missing prices, or fewer than 5 rows per section).",
+    `MarketWatch premarket validation failed (raw leaders ${marketWatch.leaders.length}, laggards ${marketWatch.laggards.length}, most active ${marketWatch.mostActive.length}).`,
   );
 
-  const finviz = await safeFetchFinvizHomepage();
-  if (finviz.warning) {
-    warnings.push(finviz.warning);
+  const fromQuotes = await moversFromPremarketQuotes(limit, warnings);
+  if (fromQuotes) {
+    return fromQuotes;
   }
 
-  const fallback = finvizMoversToPremarket(
-    (finviz.data?.topGainers ?? []).map(snapshotToMover),
-    (finviz.data?.topLosers ?? []).map(snapshotToMover),
-    (finviz.data?.unusualVolume ?? []).map(snapshotToMover),
-    limit,
-  );
-  const fromFinviz = premarketFromSections(
-    fallback,
-    limit,
-    "Finviz (fallback)",
-    warnings,
-    "premarket",
-  );
-  if (fromFinviz) {
-    warnings.push("Using Finviz top movers/unusual volume as fallback.");
-    return fromFinviz;
-  }
-
-  warnings.push(
-    "Premarket movers unavailable from MarketWatch and Finviz. Returning empty lists instead of unreliable data.",
-  );
   return emptyMovers("unavailable", warnings, "premarket");
 }
 
 export async function getPremarketMovers(limit = 20): Promise<PremarketMoversResponse> {
   const session = detectMarketSession();
   const sessionLabel = session === "premarket" ? "premarket" : "regular";
-  return getCached(`tool:premarket:v3:${sessionLabel}:${limit}`, CACHE_TTL.MARKET_DATA_MS, () =>
-    sessionLabel === "premarket" ? premarketSessionMovers(limit) : regularSessionMovers(limit),
+  return getCached(
+    `tool:premarket:v4:${sessionLabel}:${limit}`,
+    CACHE_TTL.MARKET_DATA_MS,
+    () => (sessionLabel === "premarket" ? premarketSessionMovers(limit) : regularSessionMovers(limit)),
+    {
+      ttlForValue: (value) =>
+        value.leaders.length === 0 || value.laggards.length === 0 || value.mostActive.length === 0
+          ? DEGRADED_CACHE_TTL_MS
+          : CACHE_TTL.MARKET_DATA_MS,
+    },
   );
 }
 
@@ -573,6 +643,12 @@ export async function getWatchlistSignals(
       warnings,
       signals,
     };
+  }, {
+    ttlForValue: (value) =>
+      detectMarketSession() === "premarket" &&
+      value.signals.some((signal) => signal.usingPriorSession)
+        ? DEGRADED_CACHE_TTL_MS
+        : CACHE_TTL.MARKET_DATA_MS,
   });
 }
 
@@ -674,6 +750,11 @@ export async function getPositionReview(input: {
       warnings: warnings.length > 0 ? [...new Set(warnings)] : undefined,
       earningsRisk,
     });
+  }, {
+    ttlForValue: (value) =>
+      detectMarketSession() === "premarket" && value.watchlistSignal.usingPriorSession
+        ? DEGRADED_CACHE_TTL_MS
+        : CACHE_TTL.MARKET_DATA_MS,
   });
 }
 

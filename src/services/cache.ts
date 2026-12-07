@@ -11,12 +11,17 @@ export const CACHE_TTL = {
   DAILY_REPORT_MS: 15 * 60 * 1000,
 } as const;
 
+/** Prior-session fallbacks must not stick around for the normal market-data TTL. */
+export const DEGRADED_CACHE_TTL_MS = 15_000;
+
 export async function getCached<T>(
   key: string,
   ttlMs: number,
   fetcher: () => Promise<T>,
   options?: {
     skipCacheWhen?: (value: T) => boolean;
+    /** Overrides ttlMs. Return 0 to skip the cache. */
+    ttlForValue?: (value: T) => number;
   },
 ): Promise<T> {
   const now = Date.now();
@@ -27,8 +32,9 @@ export async function getCached<T>(
   }
 
   const value = await fetcher();
-  if (!options?.skipCacheWhen?.(value)) {
-    store.set(key, { value, expiresAt: now + ttlMs, storedAt: now });
+  const ttl = options?.ttlForValue?.(value) ?? ttlMs;
+  if (ttl > 0 && !options?.skipCacheWhen?.(value)) {
+    store.set(key, { value, expiresAt: now + ttl, storedAt: now });
   }
   return value;
 }
@@ -46,6 +52,8 @@ export async function getCachedWithMeta<T>(
   fetcher: () => Promise<T>,
   options?: {
     skipCacheWhen?: (value: T) => boolean;
+    /** Overrides ttlMs. Return 0 to skip the cache. */
+    ttlForValue?: (value: T) => number;
   },
 ): Promise<CachedResult<T>> {
   const now = Date.now();
@@ -60,8 +68,9 @@ export async function getCachedWithMeta<T>(
   }
 
   const data = await fetcher();
-  if (!options?.skipCacheWhen?.(data)) {
-    store.set(key, { value: data, expiresAt: now + ttlMs, storedAt: now });
+  const ttl = options?.ttlForValue?.(data) ?? ttlMs;
+  if (ttl > 0 && !options?.skipCacheWhen?.(data)) {
+    store.set(key, { value: data, expiresAt: now + ttl, storedAt: now });
   }
   return { data, fromCache: false, cachedAt: null };
 }

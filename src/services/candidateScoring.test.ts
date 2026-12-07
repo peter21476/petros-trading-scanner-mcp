@@ -31,8 +31,8 @@ describe("candidate catalysts and penalties", () => {
     const fresh = catalystFromArticles(
       [
         {
-          headline: "Older note about a product cycle that should not win",
-          publishedAt: "2026-12-03T12:00:00Z",
+          headline: "Stock market today: indexes mixed as a jobs report surprises",
+          publishedAt: "2026-12-04T15:30:00Z",
         },
         {
           headline: "Broadcom raises guidance after a strong quarter and adds a long extra clause",
@@ -40,6 +40,7 @@ describe("candidate catalysts and penalties", () => {
         },
       ],
       now,
+      { symbol: "AVGO", companyName: "Broadcom Inc" },
     );
     assert.equal(fresh.catalystScore, 8);
     assert.equal(fresh.catalysts.length, 1);
@@ -47,7 +48,19 @@ describe("candidate catalysts and penalties", () => {
     assert.match(fresh.catalysts[0]!, /ago\)$/);
     assert.ok(fresh.catalysts[0]!.length <= 100 + " (2h ago)".length);
 
-    const none = catalystFromArticles([], now);
+    const none = catalystFromArticles([], now, { symbol: "AVGO", companyName: "Broadcom Inc" });
+    const unrelated = catalystFromArticles(
+      [
+        {
+          headline: "Stock market today: Dow, S&P 500, Nasdaq mixed",
+          publishedAt: "2026-12-04T15:00:00Z",
+        },
+      ],
+      now,
+      { symbol: "ANT", companyName: "Amphenol Corporation" },
+    );
+    assert.equal(unrelated.catalystScore, 2);
+    assert.deepEqual(unrelated.catalysts, []);
     assert.equal(none.catalystScore, 2);
     assert.deepEqual(none.catalysts, []);
   });

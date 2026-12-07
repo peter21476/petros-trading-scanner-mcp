@@ -134,8 +134,8 @@ function parseSectionTable(
   table: Parameters<cheerio.CheerioAPI>[0],
   section: PremarketSection,
 ): MoverStock[] {
-  const headers = $(table)
-    .find("th")
+  const headerNodes = $(table).find("thead th");
+  const headers = (headerNodes.length > 0 ? headerNodes : $(table).find("tr").first().find("th"))
     .toArray()
     .map((cell) => cellText($, cell).toLowerCase());
   const symbolIdx = headerIndex(headers, (header) => header === "symbol" || header === "ticker");
@@ -165,21 +165,23 @@ function parseSectionTable(
   $(table)
     .find("tbody tr")
     .each((_, row) => {
+      const rowHeader = $(row).find("th").first();
       const cells = $(row)
         .find("td")
         .toArray()
         .map((cell) => cellText($, cell));
-      const symbol = (cells[symbolIdx] ?? "").split(/\s+/)[0]?.trim() ?? "";
+      const values = rowHeader.length > 0 ? [cellText($, rowHeader), ...cells] : cells;
+      const symbol = (values[symbolIdx] ?? "").split(/\s+/)[0]?.trim().toUpperCase() ?? "";
       if (!symbol || symbol.length > 6) {
         return;
       }
       movers.push({
         symbol,
-        name: (nameIdx >= 0 ? cells[nameIdx] : symbol) || symbol,
-        price: parseNumber(cells[priceIdx]),
-        change: changeIdx >= 0 ? signedChange(cells[changeIdx]) : null,
-        changePercent: parsePercent(cells[percentIdx]),
-        volume: volumeIdx >= 0 ? roundVolume(parseVolume(cells[volumeIdx])) : null,
+        name: (nameIdx >= 0 ? values[nameIdx] : symbol) || symbol,
+        price: parseNumber(values[priceIdx]),
+        change: changeIdx >= 0 ? signedChange(values[changeIdx]) : null,
+        changePercent: parsePercent(values[percentIdx]),
+        volume: volumeIdx >= 0 ? roundVolume(parseVolume(values[volumeIdx])) : null,
       });
     });
 

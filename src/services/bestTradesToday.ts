@@ -1,5 +1,9 @@
 import { CACHE_TTL } from "./cache.js";
-import { fetchFinvizQuoteFacts, safeFetchFinvizHomepage } from "./finviz.js";
+import {
+  fetchFinvizQuoteFacts,
+  safeFetchFinvizHomepage,
+  type FinvizQuoteFacts,
+} from "./finviz.js";
 import { getEarningsCalendar } from "./marketData.js";
 import { portfolioFromAccountContext } from "./portfolio.js";
 import { buildPortfolioRotationPlan } from "./portfolioRotation.js";
@@ -13,7 +17,6 @@ import {
   guardSuggestedAction,
   isWeakMarket,
   weakMarketRisk,
-  atrPercent,
 } from "./candidateScoring.js";
 import {
   buildTradeSetup,
@@ -25,7 +28,6 @@ import {
   type SymbolAnalysisInput,
 } from "./tradeAnalysis.js";
 import { getTickerNews } from "./tickerNews.js";
-import { fetchYahooDailyBars } from "./yahooChart.js";
 import { loadTradingContext } from "./tradingContext.js";
 import { isLeveragedEtf } from "./scoring.js";
 import {
@@ -47,6 +49,7 @@ import type {
 import { TRADING_DISCLAIMER } from "../types/trading.js";
 import { mapWithConcurrency } from "../utils/asyncPool.js";
 import { detectMarketSession, tradingDaysUntil } from "../utils/marketSession.js";
+import { DEGRADED_CACHE_TTL_MS } from "./cache.js";
 import { isYahooRateLimited } from "../utils/yahooRateLimit.js";
 import type { TickerNewsArticle } from "../types/marketResearch.js";
 import { prefixPriorSession, PRIOR_SESSION_SUMMARY } from "../utils/sessionQuote.js";
@@ -57,8 +60,9 @@ const INDEX_ETFS = ["QQQ", "SOXL", "TQQQ", "SPY"] as const;
 const UNIVERSE_CAP = 40;
 const NEWS_CONCURRENCY = 8;
 const NEWS_TIMEOUT_MS = 1_500;
-const NEWS_BATCH_DEADLINE_MS = 6_000;
-const ATR_TIMEOUT_MS = 2_000;
+const NEWS_BATCH_DEADLINE_MS = 3_000;
+const FACTS_TIMEOUT_MS = 2_000;
+const FACTS_DEADLINE_MS = 3_000;
 const TIME_BUDGET_MS = 20_000;
 const QUOTE_CONCURRENCY = 8;
 const QUOTE_TIMEOUT_MS = 5_000;
@@ -66,6 +70,7 @@ const QUOTE_TIMEOUT_MS = 5_000;
 interface StoredBestTrades {
   data: BestTradesTodayResponse;
   storedAt: number;
+  ttlMs: number;
 }
 
 const freshResults = new Map<string, StoredBestTrades>();
@@ -263,6 +268,29 @@ function buildCandidateRisks(input: {
   return [...new Set(risks)].slice(0, 5);
 }
 
+function uniqueStrings(values: string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const value of values) {
+    const trimmed = value.trim();
+    const key = trimmed.toLowerCase();
+    if (!key || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(trimmed);
+  }
+  return unique;
+}
+
+function alignInvalidation(result: BestTradeCandidate): void {
+  const stopLine = `Price breaks below stop at ${result.stopLoss.price} (${result.stopLoss.percentRisk}% risk)`;
+  const rest = result.invalidationConditions.filter(
+    (line) => !/^Price breaks below stop\b/i.test(line),
+  );
+  result.invalidationConditions = [stopLine, ...rest];
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(null), ms);
@@ -294,14 +322,17 @@ async function loadCandidateNews(
     return news;
   }
   const deadline = Date.now() + NEWS_BATCH_DEADLINE_MS;
-  await mapWithConcurrency(symbols, NEWS_CONCURRENCY, async (symbol) => {
-    if (Date.now() >= deadline) {
-      news.set(symbol, []);
-      return;
-    }
-    const result = await withTimeout(getTickerNews(symbol, 5), NEWS_TIMEOUT_MS);
-    news.set(symbol, result?.articles ?? []);
-  });
+  await Promise.race([
+    mapWithConcurrency(symbols, NEWS_CONCURRENCY, async (symbol) => {
+      if (Date.now() >= deadline || !tickerNewsSourceAvailable()) {
+        news.set(symbol, []);
+        return;
+      }
+      const result = await withTimeout(getTickerNews(symbol, 5), NEWS_TIMEOUT_MS);
+      news.set(symbol, result?.articles ?? []);
+    }),
+    new Promise((resolve) => setTimeout(resolve, NEWS_BATCH_DEADLINE_MS)),
+  ]);
   return news;
 }
 
@@ -330,62 +361,78 @@ async function earningsDaysBySymbol(symbols: string[]): Promise<Map<string, numb
   return days;
 }
 
-async function applyVolatilityStops(results: BestTradeCandidate[]): Promise<void> {
-  await mapWithConcurrency(results, 2, async (result) => {
-    let percent: number | null = null;
-    if (!isYahooRateLimited()) {
-      const chart = await withTimeout(fetchYahooDailyBars(result.symbol, "3mo"), ATR_TIMEOUT_MS);
-      percent = chart ? atrPercent(chart.bars) : null;
-    }
+async function loadQuoteFacts(symbols: string[]): Promise<Map<string, FinvizQuoteFacts>> {
+  const facts = new Map<string, FinvizQuoteFacts>();
+  const deadline = Date.now() + FACTS_DEADLINE_MS;
+  await Promise.race([
+    mapWithConcurrency(symbols, 6, async (symbol) => {
+      if (Date.now() >= deadline) {
+        return;
+      }
+      const result = await withTimeout(fetchFinvizQuoteFacts(symbol), FACTS_TIMEOUT_MS);
+      if (result) {
+        facts.set(symbol, result);
+      }
+    }),
+    new Promise((resolve) => setTimeout(resolve, FACTS_DEADLINE_MS)),
+  ]);
+  return facts;
+}
 
-    const facts =
-      percent == null || result.catalysts.length === 0
-        ? await withTimeout(fetchFinvizQuoteFacts(result.symbol), ATR_TIMEOUT_MS)
-        : null;
-    if (percent == null && facts?.atrPercent != null) {
-      percent = facts.atrPercent;
-    }
-    if (result.catalysts.length === 0 && facts && facts.articles.length > 0) {
-      const news = catalystFromArticles(facts.articles);
-      const previous = result.scores.catalystScore ?? 2;
-      result.catalysts = news.catalysts;
-      result.scores = { ...result.scores, catalystScore: news.catalystScore };
-      const bump = Math.round((news.catalystScore - previous) * SCORE_WEIGHTS.catalyst * 10);
-      result.convictionScore = clamp(result.convictionScore + bump, 0, 100);
-      result.whyThisTrade = buildWhyThisTrade(
-        result.symbol,
-        result.scores,
-        result.setupType,
-        result.convictionScore,
-      );
-      const extended = result.risks.some((risk) => risk.startsWith("Extended move:"));
-      const weak = result.risks.some((risk) => risk.startsWith("Weak market:"));
-      if (
-        result.suggestedAction === "buy_watch" ||
-        result.suggestedAction === "wait_for_trigger" ||
-        result.suggestedAction === "avoid"
-      ) {
-        result.suggestedAction = guardSuggestedAction({
-          action: determineBestTradeAction(result.convictionScore, result.setupType, false),
-          extended,
-          weakMarket: weak,
-          defensive: DEFENSIVE_SYMBOLS.has(result.symbol),
-        });
+function applyPrefetchedFacts(
+  results: BestTradeCandidate[],
+  facts: Map<string, FinvizQuoteFacts>,
+): void {
+  for (const result of results) {
+    const fact = facts.get(result.symbol);
+    const percent = fact?.atrPercent;
+    if (result.catalysts.length === 0 && fact) {
+      const news = catalystFromArticles(fact.articles, new Date(), {
+        symbol: result.symbol,
+        companyName: result.companyName,
+      });
+      if (news.catalysts.length > 0) {
+        const previous = result.scores.catalystScore ?? 2;
+        result.catalysts = news.catalysts;
+        result.scores = { ...result.scores, catalystScore: news.catalystScore };
+        const bump = Math.round((news.catalystScore - previous) * SCORE_WEIGHTS.catalyst * 10);
+        result.convictionScore = clamp(result.convictionScore + bump, 0, 100);
+        result.whyThisTrade = buildWhyThisTrade(
+          result.symbol,
+          result.scores,
+          result.setupType,
+          result.convictionScore,
+        );
+        const extended = result.risks.some((risk) => risk.startsWith("Extended move:"));
+        const weak = result.risks.some((risk) => risk.startsWith("Weak market:"));
+        if (
+          result.suggestedAction === "buy_watch" ||
+          result.suggestedAction === "wait_for_trigger" ||
+          result.suggestedAction === "avoid"
+        ) {
+          result.suggestedAction = guardSuggestedAction({
+            action: determineBestTradeAction(result.convictionScore, result.setupType, false),
+            extended,
+            weakMarket: weak,
+            defensive: DEFENSIVE_SYMBOLS.has(result.symbol),
+          });
+        }
       }
     }
 
-    if (percent == null || !Number.isFinite(percent)) {
-      return;
+    if (percent != null && Number.isFinite(percent)) {
+      const levels = stopsFromVolatility({
+        entryLow: result.entryZone.low,
+        entryHigh: result.entryZone.high,
+        atrPercent: percent,
+      });
+      result.stopLoss = levels.stopLoss;
+      result.profitTargets = levels.profitTargets;
+      result.riskReward = levels.riskReward;
     }
-    const levels = stopsFromVolatility({
-      entryLow: result.entryZone.low,
-      entryHigh: result.entryZone.high,
-      atrPercent: percent,
-    });
-    result.stopLoss = levels.stopLoss;
-    result.profitTargets = levels.profitTargets;
-    result.riskReward = levels.riskReward;
-  });
+    alignInvalidation(result);
+    result.risks = uniqueStrings(result.risks);
+  }
 }
 
 /**
@@ -518,7 +565,10 @@ function scoreCandidate(input: {
     return null;
   }
 
-  const news = catalystFromArticles(input.articles);
+  const news = catalystFromArticles(input.articles, new Date(), {
+    symbol: input.analysis.symbol,
+    companyName: input.analysis.quote?.shortName ?? null,
+  });
   const scores = computeSubScores({
     analysis: input.analysis,
     market: input.market,
@@ -616,7 +666,7 @@ function scoreCandidate(input: {
     scores,
     catalysts: news.catalysts,
     earningsWithin3Days: earningsDays != null && earningsDays <= 3,
-    risks: [
+    risks: uniqueStrings([
       ...priorityRisks,
       ...(symbolIsPriorSession
         ? [
@@ -632,7 +682,7 @@ function scoreCandidate(input: {
         marketCondition: input.marketCondition,
         convictionScore,
       }),
-    ],
+    ]),
     whyThisTrade: buildWhyThisTrade(
       input.analysis.symbol,
       scores,
@@ -720,7 +770,7 @@ export async function getBestTradesToday(input: {
   const started = Date.now();
 
   const fresh = freshResults.get(cacheKey);
-  if (fresh && Date.now() - fresh.storedAt < CACHE_TTL.MARKET_DATA_MS) {
+  if (fresh && Date.now() - fresh.storedAt < fresh.ttlMs) {
     const elapsedMs = Date.now() - started;
     logger.info("[best_trades] total", {
       durationMs: elapsedMs,
@@ -756,7 +806,9 @@ export async function getBestTradesToday(input: {
 
     stage = "trading_context";
     const contextStarted = Date.now();
-    const { market, symbolAnalyses, warnings, stages: contextStages } = await loadTradingContext(symbols, {
+    const newsStarted = Date.now();
+    const volatilityStarted = Date.now();
+    const contextPromise = loadTradingContext(symbols, {
       quotes: {
         finvizSnapshot: universe.finviz?.data ?? null,
         deadlineAt,
@@ -764,13 +816,29 @@ export async function getBestTradesToday(input: {
         perCallTimeoutMs: QUOTE_TIMEOUT_MS,
         skipCorroboration: true,
       },
-    });
-    const tradingContextMs = Date.now() - contextStarted;
-    stageDurations.push({ stage: "trading_context", durationMs: tradingContextMs });
+    }).then((value) => ({ value, durationMs: Date.now() - contextStarted }));
+    const newsPromise = Promise.all([
+      loadCandidateNews(symbols),
+      earningsDaysBySymbol(symbols),
+    ]).then((value) => ({ value, durationMs: Date.now() - newsStarted }));
+    const volatilityPromise = loadQuoteFacts(symbols).then((value) => ({
+      value,
+      durationMs: Date.now() - volatilityStarted,
+    }));
+    const [contextTimed, newsTimed, volatilityTimed] = await Promise.all([
+      contextPromise,
+      newsPromise,
+      volatilityPromise,
+    ]);
+    const { market, symbolAnalyses, warnings, stages: contextStages } = contextTimed.value;
+    const [newsBySymbol, earningsDays] = newsTimed.value;
+    stageDurations.push({ stage: "trading_context", durationMs: contextTimed.durationMs });
     stageDurations.push(...contextStages);
+    stageDurations.push({ stage: "candidate_news", durationMs: newsTimed.durationMs });
+    stageDurations.push({ stage: "volatility", durationMs: volatilityTimed.durationMs });
     logger.info("[best_trades] stage", {
       stage: "trading_context",
-      durationMs: tradingContextMs,
+      durationMs: contextTimed.durationMs,
       analyses: symbolAnalyses.size,
     });
     sourceWarnings.push(...warnings, ...market.warnings);
@@ -799,19 +867,6 @@ export async function getBestTradesToday(input: {
     const heldSymbols = new Set(
       portfolio?.equityPositions.map((position) => position.symbol.toUpperCase()) ?? [],
     );
-
-    stage = "candidate_news";
-    const newsStarted = Date.now();
-    const newsSymbols = [...symbolAnalyses.keys()].sort((left, right) => {
-      const leftMove = Math.abs(symbolAnalyses.get(left)?.signal.changePercent ?? 0);
-      const rightMove = Math.abs(symbolAnalyses.get(right)?.signal.changePercent ?? 0);
-      return rightMove - leftMove;
-    });
-    const [newsBySymbol, earningsDays] = await Promise.all([
-      loadCandidateNews(newsSymbols),
-      earningsDaysBySymbol(newsSymbols),
-    ]);
-    stageDurations.push({ stage: "candidate_news", durationMs: Date.now() - newsStarted });
 
     stage = "scoring";
     const scoringStarted = Date.now();
@@ -842,19 +897,15 @@ export async function getBestTradesToday(input: {
       scored: scored.length,
     });
 
-    stage = "response";
-    const responseStarted = Date.now();
     scored.sort((a, b) => b.convictionScore - a.convictionScore);
     const results = scored.slice(0, maxResults).map((item, index) => ({
       ...item,
       rank: index + 1,
     }));
+    applyPrefetchedFacts(results, volatilityTimed.value);
 
-    stage = "volatility";
-    const volatilityStarted = Date.now();
-    await applyVolatilityStops(results);
-    stageDurations.push({ stage: "volatility", durationMs: Date.now() - volatilityStarted });
-
+    stage = "response";
+    const responseStarted = Date.now();
     const portfolioRotationPlan =
       portfolio != null
         ? buildPortfolioRotationPlan({ portfolio, results, heldSymbols })
@@ -918,9 +969,17 @@ export async function getBestTradesToday(input: {
       slowestMs: slowest.durationMs,
     });
 
-    const stored = { data: response, storedAt: Date.now() };
+    const degraded =
+      detectMarketSession() === "premarket" && results.some((row) => row.usingPriorSession);
+    const stored = {
+      data: response,
+      storedAt: Date.now(),
+      ttlMs: degraded ? DEGRADED_CACHE_TTL_MS : CACHE_TTL.MARKET_DATA_MS,
+    };
     freshResults.set(cacheKey, stored);
-    lastGoodResults.set(cacheKey, stored);
+    if (!degraded) {
+      lastGoodResults.set(cacheKey, stored);
+    }
     return response;
   } catch (error) {
     const elapsedMs = Date.now() - started;
